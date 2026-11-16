@@ -210,6 +210,75 @@ function validatePhotoDataUrl(photoUrl: unknown): string | null {
   return photoUrl;
 }
 
+const VALID_REPORT_CATEGORIES: ReportCategory[] = [
+  'NO_WATER',
+  'LOW_FLOW',
+  'DAMAGED_TAP',
+  'SUSPECTED_CONTAMINATION',
+  'MAINTENANCE_ISSUE',
+];
+const VALID_WATER_POINT_CATEGORIES = [
+  'PUBLIC_KIOSK',
+  'RO_ATM_PLANT',
+  'STANDPOST_TAP',
+  'TRANSIT_HUB_TAP',
+  'HANDPUMP_BOREWELL',
+] as const;
+const VALID_VERIFICATION_STATUSES = [
+  'OFFICIAL_VERIFIED',
+  'FIELD_VERIFIED',
+  'OSM_DISCOVERY',
+  'COMMUNITY_CANDIDATE',
+] as const;
+const VALID_INCIDENT_STAGES: IncidentStage[] = [
+  'SUBMITTED',
+  'SUSPECTED',
+  'CORROBORATED',
+  'VERIFIED',
+  'ASSIGNED',
+  'REPAIR_IN_PROGRESS',
+  'RESTORATION_CHECK',
+  'RESOLVED',
+];
+const VALID_SEVERITIES = ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'] as const;
+const VALID_VERIFICATION_TYPES = [
+  'INITIAL_INSPECTION',
+  'RESTORATION_PROOF',
+  'ROUTINE_AUDIT',
+  'ADMIN_OVERRIDE',
+] as const;
+const VALID_VERIFICATION_OUTCOMES = [
+  'OPERATIONAL_CONFIRMED',
+  'FAILURE_CONFIRMED',
+  'DEGRADED_CONFIRMED',
+  'INCONCLUSIVE',
+] as const;
+const VALID_MAINTENANCE_STATUSES = [
+  'ASSIGNED',
+  'IN_PROGRESS',
+  'COMPLETED_PENDING_CHECK',
+  'VERIFIED_RESTORED',
+] as const;
+
+function sanitizeReportForViewer(
+  report: ReturnType<typeof rowToReport>,
+  viewer?: AuthPayload
+) {
+  const canSeeReporterMetadata =
+    viewer &&
+    (viewer.role === 'OPS_MANAGER' ||
+      viewer.role === 'SUPER_ADMIN' ||
+      viewer.role === 'FIELD_WORKER' ||
+      viewer.id === report.userId);
+  if (canSeeReporterMetadata) return report;
+  return {
+    ...report,
+    latitude: null,
+    longitude: null,
+    idempotencyKey: null,
+  };
+}
+
 export function createApp() {
   initDatabase();
   const app = express();
@@ -462,11 +531,13 @@ export function createApp() {
     });
   });
 
-  app.get('/api/v1/water-points/:id', (req: Request, res: Response) => {
+  app.get('/api/v1/water-points/:id', optionalAuth, (req: AuthedRequest, res: Response) => {
     const row = db.prepare('SELECT * FROM water_points WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
     if (!row) return res.status(404).json({ error: 'Water point not found' });
     const wp = rowToWaterPoint(row);
-    const reports = (db.prepare('SELECT * FROM reports WHERE waterPointId = ? ORDER BY createdAt DESC LIMIT 20').all(wp.id) as Record<string, unknown>[]).map(rowToReport);
+    const reports = (db.prepare('SELECT * FROM reports WHERE waterPointId = ? ORDER BY createdAt DESC LIMIT 20').all(wp.id) as Record<string, unknown>[])
+      .map(rowToReport)
+      .map((r) => sanitizeReportForViewer(r, req.user));
     const incidents = (db.prepare('SELECT * FROM incidents WHERE waterPointId = ? ORDER BY createdAt DESC LIMIT 20').all(wp.id) as Record<string, unknown>[]).map(rowToIncident);
     const verifications = (db.prepare('SELECT * FROM verification_records WHERE waterPointId = ? ORDER BY createdAt DESC LIMIT 20').all(wp.id) as Record<string, unknown>[]).map(rowToVerification);
     const telemetry = (db.prepare('SELECT * FROM device_telemetry WHERE waterPointId = ? ORDER BY recordedAt DESC LIMIT 10').all(wp.id) as Record<string, unknown>[]).map(rowToTelemetry);
@@ -517,6 +588,12 @@ export function createApp() {
         return res.status(400).json({
           error: 'Valid name, address, latitude (-90..90), and longitude (-180..180) are required.',
         });
+      }
+      if (category && !(VALID_WATER_POINT_CATEGORIES as readonly string[]).includes(category)) {
+        return res.status(400).json({ error: 'Invalid water point category.' });
+      }
+      if (verificationStatus && !(VALID_VERIFICATION_STATUSES as readonly string[]).includes(verificationStatus)) {
+        return res.status(400).json({ error: 'Invalid verificationStatus value.' });
       }
       const id = `wp-${crypto.randomUUID().slice(0, 8)}`;
       const code = `MYS-REG-${String(Date.now()).slice(-4)}`;
@@ -653,6 +730,10 @@ export function createApp() {
     const waterPointId = req.query.waterPointId ? String(req.query.waterPointId) : null;
     const mine = req.query.mine === 'true';
 
+    if (mine && !req.user) {
+      return res.status(401).json({ error: 'Authentication required to view personal reports.', requestId: req.requestId });
+    }
+
     let sql = `
       SELECT r.*, wp.name as waterPointName
       FROM reports r
@@ -673,15 +754,15 @@ export function createApp() {
     sql += ' ORDER BY r.createdAt DESC LIMIT 100';
 
     const rows = db.prepare(sql).all(...params) as Record<string, unknown>[];
-    res.json({ reports: rows.map(rowToReport) });
+    res.json({ reports: rows.map(rowToReport).map((r) => sanitizeReportForViewer(r, req.user)) });
   });
 
-  app.get('/api/v1/reports/:id', (req: Request, res: Response) => {
+  app.get('/api/v1/reports/:id', optionalAuth, (req: AuthedRequest, res: Response) => {
     const row = db
       .prepare('SELECT r.*, wp.name as waterPointName FROM reports r LEFT JOIN water_points wp ON wp.id = r.waterPointId WHERE r.id = ?')
       .get(req.params.id) as Record<string, unknown> | undefined;
     if (!row) return res.status(404).json({ error: 'Report not found' });
-    res.json({ report: rowToReport(row) });
+    res.json({ report: sanitizeReportForViewer(rowToReport(row), req.user) });
   });
 
   app.post('/api/v1/reports', authenticateToken, rateLimit(20), (req: AuthedRequest, res: Response) => {
@@ -705,12 +786,38 @@ export function createApp() {
       clientTimestampIso?: string;
     };
 
-    if (!waterPointId || !category || !description || description.trim().length < 5) {
-      return res.status(400).json({ error: 'Water point, issue category, and description (>=5 chars) are required.' });
+    if (!waterPointId || !category || !VALID_REPORT_CATEGORIES.includes(category) || !description || description.trim().length < 5) {
+      return res.status(400).json({ error: 'Water point, valid issue category, and description (>=5 chars) are required.' });
+    }
+
+    const hasLat = latitude !== undefined && latitude !== null;
+    const hasLon = longitude !== undefined && longitude !== null;
+    if (hasLat !== hasLon) {
+      return res.status(400).json({ error: 'Both latitude and longitude must be provided together.' });
+    }
+    let validatedLat: number | null = null;
+    let validatedLon: number | null = null;
+    if (hasLat && hasLon) {
+      if (
+        typeof latitude !== 'number' ||
+        typeof longitude !== 'number' ||
+        !Number.isFinite(latitude) ||
+        !Number.isFinite(longitude) ||
+        latitude < -90 ||
+        latitude > 90 ||
+        longitude < -180 ||
+        longitude > 180
+      ) {
+        return res.status(400).json({ error: 'Coordinates must be valid latitude (-90..90) and longitude (-180..180).' });
+      }
+      validatedLat = latitude;
+      validatedLon = longitude;
     }
 
     if (idempotencyKey) {
-      const dupKey = db.prepare('SELECT * FROM reports WHERE idempotencyKey = ?').get(idempotencyKey) as Record<string, unknown> | undefined;
+      const dupKey = db
+        .prepare('SELECT * FROM reports WHERE idempotencyKey = ? AND userId = ?')
+        .get(idempotencyKey, req.user!.id) as Record<string, unknown> | undefined;
       if (dupKey) {
         return res.status(200).json({ report: rowToReport(dupKey), deduplicatedByKey: true });
       }
@@ -734,8 +841,8 @@ export function createApp() {
         userId: req.user!.id,
         userRole: req.user!.role,
         category,
-        latitude: typeof latitude === 'number' ? latitude : null,
-        longitude: typeof longitude === 'number' ? longitude : null,
+        latitude: validatedLat,
+        longitude: validatedLon,
         photoUrl: validatedPhoto,
         clientTimestampIso,
       },
@@ -860,8 +967,8 @@ export function createApp() {
       req.user!.role,
       category,
       description.trim(),
-      typeof latitude === 'number' ? latitude : null,
-      typeof longitude === 'number' ? longitude : null,
+      validatedLat,
+      validatedLon,
       evalResult.distanceMeters,
       validatedPhoto,
       evalResult.confidence,
@@ -888,7 +995,7 @@ export function createApp() {
       );
     }
 
-    broadcastRealtimeEvent('report:created', report);
+    broadcastRealtimeEvent('report:created', sanitizeReportForViewer(report));
     if (updatedIncident) broadcastRealtimeEvent('incident:updated', updatedIncident);
     broadcastRealtimeEvent('water_point:updated', updatedWp);
 
@@ -957,6 +1064,12 @@ export function createApp() {
       if (!waterPointId || !title || !title.trim() || !summary || !summary.trim()) {
         return res.status(400).json({ error: 'waterPointId, title, and summary are required.' });
       }
+      if (category && !VALID_REPORT_CATEGORIES.includes(category)) {
+        return res.status(400).json({ error: 'Invalid incident category.' });
+      }
+      if (severity && !(VALID_SEVERITIES as readonly string[]).includes(severity)) {
+        return res.status(400).json({ error: 'Invalid incident severity.' });
+      }
       const wpExists = db.prepare('SELECT id FROM water_points WHERE id = ?').get(waterPointId);
       if (!wpExists) {
         return res.status(404).json({ error: 'Water point not found' });
@@ -1003,6 +1116,19 @@ export function createApp() {
         overrideReason?: string;
         adminStatusOverride?: WaterPointStatus;
       };
+
+      if (stage && !VALID_INCIDENT_STAGES.includes(stage)) {
+        return res.status(400).json({ error: 'Invalid incident stage.' });
+      }
+      if (adminStatusOverride && !['OPERATIONAL', 'DEGRADED', 'UNAVAILABLE', 'MAINTENANCE', 'UNKNOWN'].includes(adminStatusOverride)) {
+        return res.status(400).json({ error: 'Invalid adminStatusOverride value.' });
+      }
+      if (assignedToUserId) {
+        const workerExists = db.prepare('SELECT id FROM users WHERE id = ?').get(assignedToUserId);
+        if (!workerExists) {
+          return res.status(404).json({ error: 'Assigned user not found.' });
+        }
+      }
 
       const nowIso = new Date().toISOString();
       const targetStage = stage || existing.stage;
@@ -1140,6 +1266,36 @@ export function createApp() {
 
       if (!waterPointId || !verificationType || !outcome || !notes || notes.trim().length < 5) {
         return res.status(400).json({ error: 'waterPointId, verificationType, outcome, and notes (>=5 chars) are required.' });
+      }
+      if (!(VALID_VERIFICATION_TYPES as readonly string[]).includes(verificationType)) {
+        return res.status(400).json({ error: 'Invalid verificationType value.' });
+      }
+      if (!(VALID_VERIFICATION_OUTCOMES as readonly string[]).includes(outcome)) {
+        return res.status(400).json({ error: 'Invalid verification outcome value.' });
+      }
+      if (
+        (verificationType === 'RESTORATION_PROOF' || verificationType === 'ADMIN_OVERRIDE') &&
+        req.user!.role === 'FIELD_WORKER'
+      ) {
+        return res.status(403).json({
+          error: 'Forbidden: independent Ops Manager or Super Admin authorization is required for Restoration Proof or Admin Override.',
+        });
+      }
+
+      const wpExists = db.prepare('SELECT id FROM water_points WHERE id = ?').get(waterPointId);
+      if (!wpExists) {
+        return res.status(404).json({ error: 'Water point not found.' });
+      }
+      if (incidentId) {
+        const incCheck = db.prepare('SELECT id, waterPointId FROM incidents WHERE id = ?').get(incidentId) as
+          | { id: string; waterPointId: string }
+          | undefined;
+        if (!incCheck) {
+          return res.status(404).json({ error: 'Linked incident not found.' });
+        }
+        if (incCheck.waterPointId !== waterPointId) {
+          return res.status(400).json({ error: 'Linked incident does not belong to the specified water point.' });
+        }
       }
 
       let validatedPhoto: string | null = null;
@@ -1363,6 +1519,15 @@ export function createApp() {
         beforePhotoUrl?: string | null;
         afterPhotoUrl?: string | null;
       };
+
+      if (status && !(VALID_MAINTENANCE_STATUSES as readonly string[]).includes(status)) {
+        return res.status(400).json({ error: 'Invalid maintenance job status value.' });
+      }
+      if (status === 'VERIFIED_RESTORED' && req.user!.role === 'FIELD_WORKER') {
+        return res.status(403).json({
+          error: 'Forbidden: maintenance jobs require independent Operations Restoration Proof confirmation to mark VERIFIED_RESTORED.',
+        });
+      }
 
       let validBefore = existing.beforePhotoUrl;
       let validAfter = existing.afterPhotoUrl;

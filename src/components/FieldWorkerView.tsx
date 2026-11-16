@@ -83,6 +83,12 @@ export function FieldWorkerView({
   }, [currentUser]);
 
   useEffect(() => {
+    if (!waterPoints.some((w) => w.id === offlineWpId) && waterPoints.length > 0) {
+      setOfflineWpId(waterPoints[0].id);
+    }
+  }, [waterPoints, offlineWpId]);
+
+  useEffect(() => {
     localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(offlineQueue));
   }, [offlineQueue]);
 
@@ -134,8 +140,10 @@ export function FieldWorkerView({
   const syncOfflineQueue = async () => {
     if (!canAccessField || offlineQueue.length === 0) return;
     setError(null);
+    setStatusMessage(null);
     const remaining: OfflineFieldNote[] = [];
     let synced = 0;
+    let lastErrMsg: string | null = null;
 
     for (const item of offlineQueue) {
       try {
@@ -150,13 +158,23 @@ export function FieldWorkerView({
           }),
         });
         synced++;
-      } catch {
+      } catch (err) {
         remaining.push(item);
+        lastErrMsg = err instanceof Error ? err.message : 'Server rejected inspection sync';
       }
     }
     setOfflineQueue(remaining);
-    setStatusMessage(`Synchronized ${synced} offline field inspection(s) to server.`);
-    onUpdated();
+    if (synced > 0) {
+      setStatusMessage(
+        remaining.length > 0
+          ? `Synchronized ${synced} offline field inspection(s); ${remaining.length} failed and stayed queued.`
+          : `Synchronized ${synced} offline field inspection(s) to server.`
+      );
+      onUpdated();
+    }
+    if (remaining.length > 0) {
+      setError(lastErrMsg || 'Failed to synchronize queued offline inspection(s).');
+    }
   };
 
   if (!canAccessField) {

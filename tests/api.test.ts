@@ -3,22 +3,27 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import WebSocket from 'ws';
 
 const testDbPath = path.resolve(process.cwd(), 'data', `test-neertrace-${Date.now()}.db`);
 process.env.NEERTRACE_DB_PATH = testDbPath;
 
 const { createApp } = await import('../server');
+const { attachRealtimeWebSocket } = await import('../server/realtime');
 
 let server: http.Server;
 let baseUrl = '';
+let wsBaseUrl = '';
 
 test.before(async () => {
   const app = createApp();
   server = http.createServer(app);
+  attachRealtimeWebSocket(server);
   await new Promise<void>((resolve) => {
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address() as { port: number };
       baseUrl = `http://127.0.0.1:${addr.port}`;
+      wsBaseUrl = `ws://127.0.0.1:${addr.port}/ws`;
       resolve();
     });
   });
@@ -409,4 +414,255 @@ test('P0 security & integrity guards: forgot-password, notification IDOR, input 
   const allIncs = incsAfter.json.incidents as Array<{ id: string }>;
   assert.ok(!allIncs.some((i) => i.id === createdIncId), 'Deleted water point child incidents must be cascade removed');
 });
+
+test('Phase 2 P0 security & workflow integrity: mine=true auth, GPS privacy redaction, FK/enum guards, and RBAC separation of duties', async () => {
+  // 1. GET /api/v1/reports?mine=true without token returns 401 (no silent leak of all reports)
+  const unauthMine = await api('/api/v1/reports?mine=true');
+  assert.equal(unauthMine.status, 401);
+
+  // 2. Authenticate Citizen & Field Worker & Ops Manager
+  const citLogin = await api('/api/v1/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'ananya.citizen@neertrace.in', password: 'Neertrace@2026' }),
+  });
+  const citToken = String(citLogin.json.token);
+
+  const otherCitLogin = await api('/api/v1/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'karthik.citizen@neertrace.in', password: 'Neertrace@2026' }),
+  });
+  const otherCitToken = String(otherCitLogin.json.token);
+
+  const fwLogin = await api('/api/v1/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'mahesh.field@neertrace.in', password: 'Neertrace@2026' }),
+  });
+  const fwToken = String(fwLogin.json.token);
+
+  // 3. Invalid category or half-specified coordinates on POST /api/v1/reports rejected (400)
+  const badCat = await api('/api/v1/reports', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${citToken}` },
+    body: JSON.stringify({
+      waterPointId: 'wp-mys-02',
+      category: 'FAKE_CATEGORY',
+      description: 'Should fail enum check.',
+    }),
+  });
+  assert.equal(badCat.status, 400);
+
+  const halfCoords = await api('/api/v1/reports', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${citToken}` },
+    body: JSON.stringify({
+      waterPointId: 'wp-mys-02',
+      category: 'LOW_FLOW',
+      description: 'Missing longitude paired coordinate.',
+      latitude: 12.31,
+    }),
+  });
+  assert.equal(halfCoords.status, 400);
+
+  // 4. Citizen submits geotagged report -> verify own view retains coords, while public & other citizen see redacted GPS
+  const submitRes = await api('/api/v1/reports', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${citToken}` },
+    body: JSON.stringify({
+      waterPointId: 'wp-mys-05',
+      category: 'LOW_FLOW',
+      description: 'Low morning trickle near Mysuru Zoo approach.',
+      latitude: 12.3025,
+      longitude: 76.6638,
+      idempotencyKey: 'privacy-test-key-1',
+    }),
+  });
+  assert.equal(submitRes.status, 201);
+  const createdRepId = (submitRes.json.report as { id: string }).id;
+
+  const publicReportRes = await api(`/api/v1/reports/${createdRepId}`);
+  assert.equal(publicReportRes.status, 200);
+  const pubRep = publicReportRes.json.report as { latitude: number | null; longitude: number | null; idempotencyKey: string | null };
+  assert.equal(pubRep.latitude, null);
+  assert.equal(pubRep.longitude, null);
+  assert.equal(pubRep.idempotencyKey, null);
+
+  const otherCitReportRes = await api(`/api/v1/reports/${createdRepId}`, {
+    headers: { Authorization: `Bearer ${otherCitToken}` },
+  });
+  assert.equal(otherCitReportRes.status, 200);
+  assert.equal((otherCitReportRes.json.report as { latitude: number | null }).latitude, null);
+
+  const ownerMineRes = await api('/api/v1/reports?mine=true', {
+    headers: { Authorization: `Bearer ${citToken}` },
+  });
+  assert.equal(ownerMineRes.status, 200);
+  const mineRep = (ownerMineRes.json.reports as Array<{ id: string; latitude: number | null }>).find((r) => r.id === createdRepId);
+  assert.ok(mineRep && mineRep.latitude === 12.3025);
+
+  const publicWpDetail = await api('/api/v1/water-points/wp-mys-05');
+  assert.equal(publicWpDetail.status, 200);
+  const wpReports = publicWpDetail.json.reports as Array<{ id: string; latitude: number | null }>;
+  const foundPublicWpRep = wpReports.find((r) => r.id === createdRepId);
+  assert.ok(foundPublicWpRep && foundPublicWpRep.latitude === null);
+
+  // 5. Same-user duplicate report within 6 hours is flagged as FLAGGED_DUPLICATE without creating duplicate count inflation
+  const dupRepeatRes = await api('/api/v1/reports', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${citToken}` },
+    body: JSON.stringify({
+      waterPointId: 'wp-mys-05',
+      category: 'LOW_FLOW',
+      description: 'Submitting a second report from the same account immediately.',
+      latitude: 12.3025,
+      longitude: 76.6638,
+    }),
+  });
+  assert.equal(dupRepeatRes.status, 201);
+  assert.equal((dupRepeatRes.json.report as { status: string }).status, 'FLAGGED_DUPLICATE');
+
+  // 6. Field Worker cannot bypass RBAC to submit RESTORATION_PROOF (403) or mark job VERIFIED_RESTORED (403)
+  const fwProofAttempt = await api('/api/v1/verifications', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${fwToken}` },
+    body: JSON.stringify({
+      waterPointId: 'wp-mys-01',
+      verificationType: 'RESTORATION_PROOF',
+      outcome: 'OPERATIONAL_CONFIRMED',
+      notes: 'Attempted self-approval by field worker.',
+    }),
+  });
+  assert.equal(fwProofAttempt.status, 403);
+
+  // Nonexistent waterPointId & cross-point incidentId validation on verifications
+  const opsLogin = await api('/api/v1/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'raghavendra.ops@neertrace.in', password: 'Neertrace@2026' }),
+  });
+  const opsToken = String(opsLogin.json.token);
+
+  const missingWpVerif = await api('/api/v1/verifications', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${opsToken}` },
+    body: JSON.stringify({
+      waterPointId: 'wp-nonexistent-999',
+      verificationType: 'ROUTINE_AUDIT',
+      outcome: 'OPERATIONAL_CONFIRMED',
+      notes: 'Should return 404 for unknown waterPointId.',
+    }),
+  });
+  assert.equal(missingWpVerif.status, 404);
+
+  const fwJobsRes = await api('/api/v1/maintenance', {
+    headers: { Authorization: `Bearer ${fwToken}` },
+  });
+  const fwJobs = fwJobsRes.json.jobs as Array<{ id: string }>;
+  assert.ok(fwJobs.length >= 1);
+
+  const fwVerifyRestoreJob = await api(`/api/v1/maintenance/${fwJobs[0].id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${fwToken}` },
+    body: JSON.stringify({ status: 'VERIFIED_RESTORED' }),
+  });
+  assert.equal(fwVerifyRestoreJob.status, 403);
+
+  const badStatusJob = await api(`/api/v1/maintenance/${fwJobs[0].id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${opsToken}` },
+    body: JSON.stringify({ status: 'ARBITRARY_STATUS' }),
+  });
+  assert.equal(badStatusJob.status, 400);
+
+  // 7. PATCH /api/v1/water-points/:id & PATCH /api/v1/profile persistence
+  const wpPatchRes = await api('/api/v1/water-points/wp-mys-05', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${opsToken}` },
+    body: JSON.stringify({ operatingSchedule: '05:30 - 21:30 IST', reason: 'Updated summer timings' }),
+  });
+  assert.equal(wpPatchRes.status, 200);
+  assert.equal((wpPatchRes.json.waterPoint as { operatingSchedule: string }).operatingSchedule, '05:30 - 21:30 IST');
+
+  const profPatchRes = await api('/api/v1/profile', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${citToken}` },
+    body: JSON.stringify({ name: 'Ananya S. (Verified Citizen)', ward: 'Ward 24 - Devaraja' }),
+  });
+  assert.equal(profPatchRes.status, 200);
+  assert.equal((profPatchRes.json.user as { name: string }).name, 'Ananya S. (Verified Citizen)');
+});
+
+test('real-time WebSocket /ws streams system:connected and redacted live events on report submission', async () => {
+  const received: Array<{ event: string; payload: Record<string, unknown> }> = [];
+  const ws = new WebSocket(wsBaseUrl);
+
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('WebSocket connect timeout')), 5000);
+    ws.on('open', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    ws.on('error', reject);
+  });
+
+  ws.on('message', (raw) => {
+    try {
+      received.push(JSON.parse(raw.toString()) as { event: string; payload: Record<string, unknown> });
+    } catch {
+      // ignore malformed
+    }
+  });
+
+  // Trigger a live geotagged report and verify WS broadcast arrives without GPS coordinates
+  const citLogin = await api('/api/v1/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'karthik.citizen@neertrace.in', password: 'Neertrace@2026' }),
+  });
+  const citToken = String(citLogin.json.token);
+
+  const repRes = await api('/api/v1/reports', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${citToken}` },
+    body: JSON.stringify({
+      waterPointId: 'wp-mys-06',
+      category: 'DAMAGED_TAP',
+      description: 'Spring push-cock leaking continuously at Railway Junction standpost.',
+      latitude: 12.3164,
+      longitude: 76.6458,
+      idempotencyKey: 'ws-test-idem-1',
+    }),
+  });
+  assert.equal(repRes.status, 201);
+
+  // Wait up to 2s for WebSocket events to flush
+  await new Promise<void>((resolve) => {
+    const start = Date.now();
+    const poll = setInterval(() => {
+      const hasReport = received.some((m) => m.event === 'report:created');
+      const hasWp = received.some((m) => m.event === 'water_point:updated');
+      if ((hasReport && hasWp) || Date.now() - start > 2000) {
+        clearInterval(poll);
+        resolve();
+      }
+    }, 30);
+  });
+
+  ws.close();
+  await new Promise<void>((resolve) => setTimeout(resolve, 50));
+
+  assert.ok(received.some((m) => m.event === 'system:connected'), 'WS must emit system:connected handshake');
+  const repEvent = received.find((m) => m.event === 'report:created');
+  assert.ok(repEvent, 'WS must emit report:created live event');
+  assert.equal(repEvent.payload.latitude, null, 'Public WS broadcast must redact reporter latitude');
+  assert.equal(repEvent.payload.longitude, null, 'Public WS broadcast must redact reporter longitude');
+  assert.equal(repEvent.payload.idempotencyKey, null, 'Public WS broadcast must redact idempotencyKey');
+  assert.ok(received.some((m) => m.event === 'water_point:updated'), 'WS must emit water_point:updated');
+  const notifEvent = received.find((m) => m.event === 'notification:created');
+  assert.ok(notifEvent, 'WS must emit notification:created for Ops Manager');
+  assert.equal(notifEvent.payload.message, undefined, 'Role-targeted notification WS event must redact message body');
+});
+
 

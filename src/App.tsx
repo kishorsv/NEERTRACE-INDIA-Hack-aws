@@ -121,8 +121,20 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    loadAllData();
-  }, [loadAllData, currentUser]);
+    const verifyAndLoad = async () => {
+      if (getStoredToken()) {
+        try {
+          const profileRes = await apiFetch<{ user: UserRecord }>('/api/v1/profile');
+          setCurrentUser(profileRes.user);
+        } catch {
+          clearAuthSession();
+          setCurrentUser(null);
+        }
+      }
+      await loadAllData();
+    };
+    verifyAndLoad();
+  }, [loadAllData]);
 
   // Register Service Worker and listen for notification click focus events
   useEffect(() => {
