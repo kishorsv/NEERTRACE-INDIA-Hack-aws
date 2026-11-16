@@ -66,12 +66,18 @@ interface AuthedRequest extends Request {
   requestId?: string;
 }
 
-// Simple sliding-window rate limiter per IP
+// Sliding-window rate limiter scoped per endpoint and client IP
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 function rateLimit(maxPerMinute: number) {
   return (req: Request, res: Response, next: NextFunction) => {
-    const key = req.ip || 'local';
+    const scope = `${req.method}:${req.route?.path || req.path}`;
+    const key = `${scope}:${req.ip || 'local'}`;
     const now = Date.now();
+    if (rateBuckets.size > 2000) {
+      for (const [k, v] of rateBuckets.entries()) {
+        if (v.resetAt <= now) rateBuckets.delete(k);
+      }
+    }
     const bucket = rateBuckets.get(key);
     if (!bucket || bucket.resetAt <= now) {
       rateBuckets.set(key, { count: 1, resetAt: now + 60_000 });

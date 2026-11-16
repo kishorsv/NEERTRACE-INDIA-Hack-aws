@@ -9,7 +9,7 @@ const testDbPath = path.resolve(process.cwd(), 'data', `test-neertrace-${Date.no
 process.env.NEERTRACE_DB_PATH = testDbPath;
 
 const { createApp } = await import('../server');
-const { attachRealtimeWebSocket } = await import('../server/realtime');
+const { attachRealtimeWebSocket, closeRealtimeWebSocket } = await import('../server/realtime');
 
 let server: http.Server;
 let baseUrl = '';
@@ -30,6 +30,8 @@ test.before(async () => {
 });
 
 test.after(async () => {
+  closeRealtimeWebSocket();
+  server.closeAllConnections?.();
   await new Promise<void>((resolve) => server.close(() => resolve()));
   for (const suffix of ['', '-wal', '-shm']) {
     const file = `${testDbPath}${suffix}`;
@@ -598,60 +600,61 @@ test('real-time WebSocket /ws streams system:connected and redacted live events 
   const received: Array<{ event: string; payload: Record<string, unknown> }> = [];
   const ws = new WebSocket(wsBaseUrl);
 
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('WebSocket connect timeout')), 5000);
-    ws.on('open', () => {
-      clearTimeout(timer);
-      resolve();
-    });
-    ws.on('error', reject);
-  });
-
-  ws.on('message', (raw) => {
-    try {
-      received.push(JSON.parse(raw.toString()) as { event: string; payload: Record<string, unknown> });
-    } catch {
-      // ignore malformed
-    }
-  });
-
-  // Trigger a live geotagged report and verify WS broadcast arrives without GPS coordinates
-  const citLogin = await api('/api/v1/auth/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email: 'karthik.citizen@neertrace.in', password: 'Neertrace@2026' }),
-  });
-  const citToken = String(citLogin.json.token);
-
-  const repRes = await api('/api/v1/reports', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${citToken}` },
-    body: JSON.stringify({
-      waterPointId: 'wp-mys-06',
-      category: 'DAMAGED_TAP',
-      description: 'Spring push-cock leaking continuously at Railway Junction standpost.',
-      latitude: 12.3164,
-      longitude: 76.6458,
-      idempotencyKey: 'ws-test-idem-1',
-    }),
-  });
-  assert.equal(repRes.status, 201);
-
-  // Wait up to 2s for WebSocket events to flush
-  await new Promise<void>((resolve) => {
-    const start = Date.now();
-    const poll = setInterval(() => {
-      const hasReport = received.some((m) => m.event === 'report:created');
-      const hasWp = received.some((m) => m.event === 'water_point:updated');
-      if ((hasReport && hasWp) || Date.now() - start > 2000) {
-        clearInterval(poll);
-        resolve();
+  try {
+    ws.on('message', (raw) => {
+      try {
+        received.push(JSON.parse(raw.toString()) as { event: string; payload: Record<string, unknown> });
+      } catch {
+        // ignore malformed
       }
-    }, 30);
-  });
+    });
 
-  ws.close();
-  await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('WebSocket connect timeout')), 5000);
+      ws.on('open', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      ws.on('error', reject);
+    });
+
+    // Trigger a live geotagged report and verify WS broadcast arrives without GPS coordinates
+    const citLogin = await api('/api/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'karthik.citizen@neertrace.in', password: 'Neertrace@2026' }),
+    });
+    const citToken = String(citLogin.json.token);
+
+    const repRes = await api('/api/v1/reports', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${citToken}` },
+      body: JSON.stringify({
+        waterPointId: 'wp-mys-06',
+        category: 'DAMAGED_TAP',
+        description: 'Spring push-cock leaking continuously at Railway Junction standpost.',
+        latitude: 12.3164,
+        longitude: 76.6458,
+        idempotencyKey: 'ws-test-idem-1',
+      }),
+    });
+    assert.equal(repRes.status, 201);
+
+    // Wait up to 2s for WebSocket events to flush
+    await new Promise<void>((resolve) => {
+      const start = Date.now();
+      const poll = setInterval(() => {
+        const hasReport = received.some((m) => m.event === 'report:created');
+        const hasWp = received.some((m) => m.event === 'water_point:updated');
+        if ((hasReport && hasWp) || Date.now() - start > 2000) {
+          clearInterval(poll);
+          resolve();
+        }
+      }, 30);
+    });
+  } finally {
+    ws.terminate();
+  }
 
   assert.ok(received.some((m) => m.event === 'system:connected'), 'WS must emit system:connected handshake');
   const repEvent = received.find((m) => m.event === 'report:created');

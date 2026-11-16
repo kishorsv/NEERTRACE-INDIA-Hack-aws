@@ -44,3 +44,12 @@ export function broadcastRealtimeEvent(event: RealtimeEventType, payload: unknow
     }
   }
 }
+
+export function closeRealtimeWebSocket(): void {
+  if (!wss) return;
+  for (const client of wss.clients) {
+    client.terminate();
+  }
+  wss.close();
+  wss = null;
+}
