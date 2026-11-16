@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Camera, CheckCircle2, MapPin, ShieldAlert } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Camera, CheckCircle2, CloudOff, MapPin, RefreshCw, ShieldAlert } from 'lucide-react';
 import type {
   AlternativeWaterPoint,
   IncidentRecord,
@@ -9,6 +9,13 @@ import type {
   WaterPoint,
 } from '../../shared/types';
 import { apiFetch } from '../utils/api';
+import {
+  enqueuePendingSubmission,
+  isLikelyNetworkOfflineError,
+  listPendingSubmissions,
+  syncPendingSubmissions,
+  type PendingSubmissionRecord,
+} from '../utils/offlineDb';
 import { IncidentStageText } from './StatusText';
 
 interface CitizenReportViewProps {
@@ -51,6 +58,9 @@ export function CitizenReportView({
     evaluation: { confidence: number; flags: string[]; status: string };
   } | null>(null);
   const [myReports, setMyReports] = useState<ReportRecord[]>([]);
+  const [pendingOfflineReports, setPendingOfflineReports] = useState<PendingSubmissionRecord[]>([]);
+  const [queuedNotice, setQueuedNotice] = useState<string | null>(null);
+  const [syncingPending, setSyncingPending] = useState(false);
   const draftIdempotencyKeyRef = useRef<string>('');
 
   useEffect(() => {
@@ -65,16 +75,32 @@ export function CitizenReportView({
     }
   }, [preselectedWaterPointId, waterPoints, waterPointId]);
 
-  const loadMyReports = () => {
+  const loadMyReports = useCallback(() => {
     if (!currentUser) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
     apiFetch<{ reports: ReportRecord[] }>('/api/v1/reports?mine=true')
       .then((res) => setMyReports(res.reports))
       .catch(() => {});
-  };
+  }, [currentUser]);
+
+  const loadPendingOffline = useCallback(async () => {
+    const items = await listPendingSubmissions().catch(() => []);
+    setPendingOfflineReports(items.filter((i) => i.type === 'CITIZEN_REPORT'));
+  }, []);
 
   useEffect(() => {
     loadMyReports();
-  }, [currentUser]);
+    loadPendingOffline();
+  }, [currentUser, loadMyReports, loadPendingOffline]);
+
+  useEffect(() => {
+    const onQueueChanged = () => {
+      loadPendingOffline();
+      loadMyReports();
+    };
+    window.addEventListener('neertrace:offline-queue-changed', onQueueChanged);
+    return () => window.removeEventListener('neertrace:offline-queue-changed', onQueueChanged);
+  }, [loadMyReports, loadPendingOffline]);
 
   const captureBrowserGps = () => {
     if (!locationConsent) {
@@ -130,12 +156,48 @@ export function CitizenReportView({
       return;
     }
     setError(null);
+    setQueuedNotice(null);
     setSubmitting(true);
-    try {
-      if (!draftIdempotencyKeyRef.current) {
-        draftIdempotencyKeyRef.current = `idem-${currentUser.id}-${waterPointId}-${Date.now()}`;
+
+    if (!draftIdempotencyKeyRef.current) {
+      draftIdempotencyKeyRef.current = `idem-${currentUser.id}-${waterPointId}-${Date.now()}`;
+    }
+    const idempotencyKey = draftIdempotencyKeyRef.current;
+    const payload = {
+      waterPointId,
+      category,
+      description,
+      latitude: locationConsent ? latitude : null,
+      longitude: locationConsent ? longitude : null,
+      photoUrl,
+      idempotencyKey,
+      clientTimestampIso: new Date().toISOString(),
+    };
+    const wpName = waterPoints.find((w) => w.id === waterPointId)?.name || waterPointId;
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      try {
+        await enqueuePendingSubmission({
+          type: 'CITIZEN_REPORT',
+          endpoint: '/api/v1/reports',
+          method: 'POST',
+          payload,
+          waterPointId,
+          waterPointName: wpName,
+          summary: `${category.replace(/_/g, ' ')}: ${description.trim()}`,
+        });
+        draftIdempotencyKeyRef.current = '';
+        setDescription('');
+        setPhotoUrl(null);
+        setQueuedNotice('Connectivity unavailable — geotagged report saved to IndexedDB offline queue and will sync automatically when online.');
+        await loadPendingOffline();
+      } finally {
+        setSubmitting(false);
       }
-      const idempotencyKey = draftIdempotencyKeyRef.current;
+      return;
+    }
+
+    try {
       const res = await apiFetch<{
         report: ReportRecord;
         incident: IncidentRecord | null;
@@ -143,16 +205,7 @@ export function CitizenReportView({
         evaluation: { confidence: number; flags: string[]; status: string };
       }>('/api/v1/reports', {
         method: 'POST',
-        body: JSON.stringify({
-          waterPointId,
-          category,
-          description,
-          latitude: locationConsent ? latitude : null,
-          longitude: locationConsent ? longitude : null,
-          photoUrl,
-          idempotencyKey,
-          clientTimestampIso: new Date().toISOString(),
-        }),
+        body: JSON.stringify(payload),
       });
       draftIdempotencyKeyRef.current = '';
       setResult(res);
@@ -161,9 +214,44 @@ export function CitizenReportView({
       loadMyReports();
       onReportSubmitted();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to submit report');
+      if (isLikelyNetworkOfflineError(err)) {
+        await enqueuePendingSubmission({
+          type: 'CITIZEN_REPORT',
+          endpoint: '/api/v1/reports',
+          method: 'POST',
+          payload,
+          waterPointId,
+          waterPointName: wpName,
+          summary: `${category.replace(/_/g, ' ')}: ${description.trim()}`,
+        });
+        draftIdempotencyKeyRef.current = '';
+        setDescription('');
+        setPhotoUrl(null);
+        setQueuedNotice('Network connection interrupted — report saved in IndexedDB offline queue for automatic Service Worker replay.');
+        await loadPendingOffline();
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to submit report');
+      }
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleSyncOfflineReports = async () => {
+    setSyncingPending(true);
+    setError(null);
+    try {
+      const syncRes = await syncPendingSubmissions();
+      await loadPendingOffline();
+      if (syncRes.synced > 0) {
+        setQueuedNotice(`Synced ${syncRes.synced} queued report(s) from IndexedDB to server.`);
+        loadMyReports();
+        onReportSubmitted();
+      } else if (syncRes.lastError) {
+        setError(syncRes.lastError);
+      }
+    } finally {
+      setSyncingPending(false);
     }
   };
 
@@ -195,6 +283,12 @@ export function CitizenReportView({
         {error && (
           <div className="mt-4 p-3 rounded-lg border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/30 text-xs text-rose-700 dark:text-rose-300">
             {error}
+          </div>
+        )}
+        {queuedNotice && (
+          <div className="mt-4 p-3 rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-800 dark:text-amber-300 flex items-start gap-2">
+            <CloudOff className="w-4 h-4 mt-0.5 shrink-0" />
+            <span>{queuedNotice}</span>
           </div>
         )}
 
@@ -361,6 +455,43 @@ export function CitizenReportView({
                 </div>
               </div>
             )}
+          </section>
+        )}
+
+        {pendingOfflineReports.length > 0 && (
+          <section className="p-5 rounded-xl border border-amber-200 dark:border-amber-900 bg-white dark:bg-slate-900 space-y-3">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                Pending Offline Queue (IndexedDB · {pendingOfflineReports.length})
+              </h2>
+              <button
+                type="button"
+                disabled={syncingPending}
+                onClick={handleSyncOfflineReports}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-sky-700 hover:bg-sky-800 rounded-md disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${syncingPending ? 'animate-spin' : ''}`} />
+                <span>Sync</span>
+              </button>
+            </div>
+            <div className="space-y-2 max-h-56 overflow-y-auto">
+              {pendingOfflineReports.map((item) => (
+                <div key={item.localId} className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {item.waterPointName}
+                    </span>
+                    <span className="font-mono text-[11px] text-amber-700 dark:text-amber-400">
+                      {item.syncStatus}
+                    </span>
+                  </div>
+                  <p className="text-slate-600 dark:text-slate-400 mt-0.5">{item.summary}</p>
+                  <div className="text-[11px] font-mono text-slate-400 mt-0.5">
+                    Stored in IndexedDB · {new Date(item.createdAt).toLocaleString()}
+                  </div>
+                </div>
+              ))}
+            </div>
           </section>
         )}
 

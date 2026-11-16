@@ -31,6 +31,16 @@ import {
   getStoredUser,
 } from './utils/api';
 import {
+  WifiOff,
+  RefreshCw,
+} from 'lucide-react';
+import {
+  cacheWaterPointsSnapshot,
+  getCachedWaterPointsSnapshot,
+  listPendingSubmissions,
+  syncPendingSubmissions,
+} from './utils/offlineDb';
+import {
   getBrowserNotificationPermission,
   loadProximityGuardState,
   registerProximityServiceWorker,
@@ -96,53 +106,147 @@ export default function App() {
   const [proximityError, setProximityError] = useState<string | null>(null);
   const [checkingProximity, setCheckingProximity] = useState(false);
 
+  const [offlineErrorBanner, setOfflineErrorBanner] = useState<string | null>(null);
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [servingOfflineCache, setServingOfflineCache] = useState(false);
+  const [cachedAtIso, setCachedAtIso] = useState<string | null>(null);
+  const [pendingOfflineCount, setPendingOfflineCount] = useState(0);
+  const [syncingOfflineQueue, setSyncingOfflineQueue] = useState(false);
+  const [offlineSyncNotice, setOfflineSyncNotice] = useState<string | null>(null);
+
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
     localStorage.setItem('neertrace_theme', darkMode ? 'dark' : 'light');
   }, [darkMode]);
 
+  const refreshOfflineMeta = useCallback(async () => {
+    const [pending, snap] = await Promise.all([
+      listPendingSubmissions().catch(() => []),
+      getCachedWaterPointsSnapshot().catch(() => ({ waterPoints: [], cachedAt: null })),
+    ]);
+    setPendingOfflineCount(pending.length);
+    if (snap.cachedAt) setCachedAtIso(snap.cachedAt);
+  }, []);
+
   const loadAllData = useCallback(async () => {
     try {
       const [wpRes, incRes, ovRes, notRes, healthRes] = await Promise.all([
-        apiFetch<{ waterPoints: WaterPoint[] }>('/api/v1/water-points?limit=100'),
-        apiFetch<{ incidents: IncidentRecord[] }>('/api/v1/incidents'),
-        apiFetch<OverviewPayload>('/api/v1/analytics/overview'),
-        apiFetch<{ notifications: NotificationRecord[] }>('/api/v1/notifications'),
-        apiFetch<{ status: string }>('/api/v1/health'),
+        apiFetch<{ waterPoints: WaterPoint[]; offlineCache?: boolean; cachedAt?: string }>('/api/v1/water-points?limit=100'),
+        apiFetch<{ incidents: IncidentRecord[]; offlineCache?: boolean }>('/api/v1/incidents'),
+        apiFetch<OverviewPayload & { offlineCache?: boolean }>('/api/v1/analytics/overview'),
+        apiFetch<{ notifications: NotificationRecord[] }>('/api/v1/notifications').catch(() => ({ notifications: [] as NotificationRecord[] })),
+        apiFetch<{ status: string }>('/api/v1/health').catch(() => ({ status: 'OFFLINE' })),
       ]);
       setWaterPoints(wpRes.waterPoints);
       setIncidents(incRes.incidents);
       setOverview(ovRes);
       setNotifications(notRes.notifications);
-      setApiHealthy(healthRes.status === 'HEALTHY');
+      const fromOfflineSw = Boolean(wpRes.offlineCache);
+      setServingOfflineCache(fromOfflineSw || !navigator.onLine);
+      setApiHealthy(!fromOfflineSw && healthRes.status === 'HEALTHY');
+      if (!fromOfflineSw && wpRes.waterPoints.length > 0) {
+        cacheWaterPointsSnapshot(wpRes.waterPoints).then(refreshOfflineMeta).catch(() => undefined);
+      } else if (wpRes.cachedAt) {
+        setCachedAtIso(wpRes.cachedAt);
+      }
+      setOfflineErrorBanner(null);
     } catch {
+      const cached = await getCachedWaterPointsSnapshot().catch(() => ({ waterPoints: [], cachedAt: null }));
+      if (cached.waterPoints.length > 0) {
+        setWaterPoints(cached.waterPoints);
+        setCachedAtIso(cached.cachedAt);
+        setServingOfflineCache(true);
+      } else {
+        setOfflineErrorBanner('Connectivity lost and no cached water-point snapshot exists yet.');
+      }
       setApiHealthy(false);
     }
-  }, []);
+  }, [refreshOfflineMeta]);
+
+  const handleManualOfflineSync = useCallback(async () => {
+    setSyncingOfflineQueue(true);
+    setOfflineSyncNotice(null);
+    try {
+      const result = await syncPendingSubmissions();
+      await refreshOfflineMeta();
+      if (result.synced > 0) {
+        setOfflineSyncNotice(
+          result.remaining > 0
+            ? `Synced ${result.synced} offline item(s) via Service Worker/IndexedDB; ${result.remaining} pending.`
+            : `Synced ${result.synced} queued offline submission(s) to server.`
+        );
+        await loadAllData();
+      } else if (result.remaining > 0 && result.lastError) {
+        setOfflineSyncNotice(`Sync deferred (${result.remaining} pending): ${result.lastError}`);
+      }
+    } finally {
+      setSyncingOfflineQueue(false);
+    }
+  }, [loadAllData, refreshOfflineMeta]);
 
   useEffect(() => {
     const verifyAndLoad = async () => {
-      if (getStoredToken()) {
+      if (getStoredToken() && navigator.onLine) {
         try {
           const profileRes = await apiFetch<{ user: UserRecord }>('/api/v1/profile');
           setCurrentUser(profileRes.user);
-        } catch {
-          clearAuthSession();
-          setCurrentUser(null);
+        } catch (err) {
+          // Only clear stored session on explicit 401/auth rejection, not offline network errors
+          const msg = err instanceof Error ? err.message.toLowerCase() : '';
+          if (msg.includes('invalid') || msg.includes('expired') || msg.includes('authentication')) {
+            clearAuthSession();
+            setCurrentUser(null);
+          }
         }
       }
+      await refreshOfflineMeta();
       await loadAllData();
     };
     verifyAndLoad();
-  }, [loadAllData]);
+  }, [loadAllData, refreshOfflineMeta]);
 
-  // Register Service Worker and listen for notification click focus events
+  // Track online/offline state, Service Worker sync completions, and auto-replay IndexedDB queue
+  useEffect(() => {
+    const onOnline = () => {
+      setIsOnline(true);
+      setServingOfflineCache(false);
+      handleManualOfflineSync();
+      loadAllData();
+    };
+    const onOffline = () => {
+      setIsOnline(false);
+      setServingOfflineCache(true);
+    };
+    const onQueueChanged = () => {
+      refreshOfflineMeta();
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('neertrace:offline-queue-changed', onQueueChanged);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('neertrace:offline-queue-changed', onQueueChanged);
+    };
+  }, [handleManualOfflineSync, loadAllData, refreshOfflineMeta]);
+
+  // Register Service Worker and listen for notification click focus & SW sync events
   useEffect(() => {
     registerProximityServiceWorker();
     const onSwMessage = (event: MessageEvent) => {
       if (event.data?.type === 'FOCUS_WATER_POINT' && event.data.waterPointId) {
         setViewMode('workspace');
         setSelectedWaterPointId(String(event.data.waterPointId));
+      } else if (event.data?.type === 'OFFLINE_QUEUE_SYNCED') {
+        refreshOfflineMeta();
+        if (Number(event.data.synced || 0) > 0) {
+          setOfflineSyncNotice(
+            `Service Worker synced ${event.data.synced} offline item(s) from IndexedDB.`
+          );
+          loadAllData();
+        }
       }
     };
     const onCustomFocus = (event: Event) => {
@@ -158,7 +262,7 @@ export default function App() {
       navigator.serviceWorker?.removeEventListener('message', onSwMessage);
       window.removeEventListener('neertrace:focus-water-point', onCustomFocus);
     };
-  }, []);
+  }, [loadAllData, refreshOfflineMeta]);
 
   const performProximityEvaluation = useCallback(
     async (
@@ -563,6 +667,51 @@ export default function App() {
         </header>
 
         <main className="flex-1 p-4 lg:p-6 max-w-[1440px] w-full mx-auto">
+          {(!isOnline || servingOfflineCache || pendingOfflineCount > 0 || offlineSyncNotice || offlineErrorBanner) && (
+            <div
+              role="status"
+              data-testid="offline-status-banner"
+              className={`mb-4 p-3.5 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs no-print ${
+                !isOnline || servingOfflineCache
+                  ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200'
+                  : 'border-sky-200 dark:border-sky-900 bg-sky-50 dark:bg-sky-950/30 text-sky-900 dark:text-sky-200'
+              }`}
+            >
+              <div className="flex items-start gap-2.5">
+                <WifiOff className="w-4 h-4 mt-0.5 shrink-0" />
+                <div>
+                  <div className="font-semibold">
+                    {!isOnline || servingOfflineCache
+                      ? 'Offline Mode Active — IndexedDB Cached Water Point Status'
+                      : pendingOfflineCount > 0
+                        ? `Connectivity Restored — ${pendingOfflineCount} Queued Submission(s) in IndexedDB`
+                        : 'Offline Sync Status'}
+                  </div>
+                  <div className="text-[11px] opacity-90 mt-0.5">
+                    {offlineErrorBanner
+                      ? offlineErrorBanner
+                      : offlineSyncNotice
+                        ? offlineSyncNotice
+                        : `${waterPoints.length} water point(s) cached${
+                            cachedAtIso ? ` at ${new Date(cachedAtIso).toLocaleTimeString()}` : ''
+                          } · ${pendingOfflineCount} queued report/field action(s) stored in IndexedDB.`}
+                  </div>
+                </div>
+              </div>
+              {pendingOfflineCount > 0 && isOnline && (
+                <button
+                  type="button"
+                  disabled={syncingOfflineQueue}
+                  onClick={handleManualOfflineSync}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-sky-700 hover:bg-sky-800 rounded-lg shrink-0 disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncingOfflineQueue ? 'animate-spin' : ''}`} />
+                  <span>{syncingOfflineQueue ? 'Syncing IndexedDB...' : `Sync ${pendingOfflineCount} Queued`}</span>
+                </button>
+              )}
+            </div>
+          )}
+
           {proximityBannerAlerts.length > 0 && (
             <div
               role="alert"

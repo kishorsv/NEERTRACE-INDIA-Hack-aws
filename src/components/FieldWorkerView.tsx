@@ -1,17 +1,17 @@
-import React, { useEffect, useState } from 'react';
-import { Navigation, Radio, RefreshCw, Wrench } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Camera, Database, Navigation, Radio, RefreshCw, Trash2, Wrench } from 'lucide-react';
 import type { MaintenanceJob, ProximityAlertMatch, UserRecord, WaterPoint } from '../../shared/types';
 import { apiFetch } from '../utils/api';
-
-const OFFLINE_QUEUE_KEY = 'neertrace_field_offline_queue';
-
-interface OfflineFieldNote {
-  localId: string;
-  waterPointId: string;
-  notes: string;
-  outcome: 'OPERATIONAL_CONFIRMED' | 'FAILURE_CONFIRMED' | 'DEGRADED_CONFIRMED';
-  createdAt: string;
-}
+import {
+  enqueuePendingSubmission,
+  getCachedWaterPointsSnapshot,
+  isLikelyNetworkOfflineError,
+  listPendingSubmissions,
+  removePendingSubmission,
+  syncPendingSubmissions,
+  type PendingSubmissionRecord,
+} from '../utils/offlineDb';
+import { StatusText } from './StatusText';
 
 interface FieldWorkerViewProps {
   waterPoints: WaterPoint[];
@@ -50,18 +50,15 @@ export function FieldWorkerView({
     drainageClear: true,
   });
 
-  // Offline capture queue
-  const [offlineQueue, setOfflineQueue] = useState<OfflineFieldNote[]>(() => {
-    try {
-      const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
-      return raw ? (JSON.parse(raw) as OfflineFieldNote[]) : [];
-    } catch {
-      return [];
-    }
-  });
+  // IndexedDB offline queue & cached water point status
+  const [offlineQueue, setOfflineQueue] = useState<PendingSubmissionRecord[]>([]);
+  const [cachedSnapshotAt, setCachedSnapshotAt] = useState<string | null>(null);
+  const [cachedWaterPoints, setCachedWaterPoints] = useState<WaterPoint[]>([]);
   const [offlineWpId, setOfflineWpId] = useState(waterPoints[0]?.id || 'wp-mys-01');
   const [offlineNotes, setOfflineNotes] = useState('');
   const [offlineOutcome, setOfflineOutcome] = useState<'OPERATIONAL_CONFIRMED' | 'FAILURE_CONFIRMED' | 'DEGRADED_CONFIRMED'>('OPERATIONAL_CONFIRMED');
+  const [offlinePhotoUrl, setOfflinePhotoUrl] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState(false);
 
   const canAccessField =
     currentUser &&
@@ -69,28 +66,43 @@ export function FieldWorkerView({
       currentUser.role === 'OPS_MANAGER' ||
       currentUser.role === 'SUPER_ADMIN');
 
-  const loadJobs = () => {
+  const refreshIdbState = useCallback(async () => {
+    const [pending, snap] = await Promise.all([
+      listPendingSubmissions().catch(() => []),
+      getCachedWaterPointsSnapshot().catch(() => ({ waterPoints: [], cachedAt: null })),
+    ]);
+    setOfflineQueue(pending);
+    setCachedWaterPoints(snap.waterPoints.length > 0 ? snap.waterPoints : waterPoints);
+    setCachedSnapshotAt(snap.cachedAt);
+  }, [waterPoints]);
+
+  const loadJobs = useCallback(() => {
     if (!canAccessField) return;
     setLoading(true);
     apiFetch<{ jobs: MaintenanceJob[] }>('/api/v1/maintenance')
       .then((res) => setJobs(res.jobs))
       .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load maintenance jobs'))
       .finally(() => setLoading(false));
-  };
+  }, [canAccessField]);
 
   useEffect(() => {
     loadJobs();
-  }, [currentUser]);
+    refreshIdbState();
+  }, [currentUser, loadJobs, refreshIdbState]);
+
+  useEffect(() => {
+    const onQueueChanged = () => {
+      refreshIdbState();
+    };
+    window.addEventListener('neertrace:offline-queue-changed', onQueueChanged);
+    return () => window.removeEventListener('neertrace:offline-queue-changed', onQueueChanged);
+  }, [refreshIdbState]);
 
   useEffect(() => {
     if (!waterPoints.some((w) => w.id === offlineWpId) && waterPoints.length > 0) {
       setOfflineWpId(waterPoints[0].id);
     }
   }, [waterPoints, offlineWpId]);
-
-  useEffect(() => {
-    localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(offlineQueue));
-  }, [offlineQueue]);
 
   const updateJob = async (
     jobId: string,
@@ -100,14 +112,33 @@ export function FieldWorkerView({
   ) => {
     setError(null);
     setStatusMessage(null);
+    const jobObj = jobs.find((j) => j.id === jobId);
+    const payload = {
+      status,
+      workNotes: notesOverride,
+      checklist: checklistOverride,
+    };
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      await enqueuePendingSubmission({
+        type: 'MAINTENANCE_UPDATE',
+        endpoint: `/api/v1/maintenance/${jobId}`,
+        method: 'PATCH',
+        payload,
+        waterPointId: jobObj?.waterPointId || offlineWpId,
+        waterPointName: jobObj?.waterPointName || jobObj?.waterPointId || jobId,
+        summary: `Job ${jobId} → ${status}`,
+      });
+      setStatusMessage(`Offline: queued maintenance job update (${status}) in IndexedDB for automatic sync.`);
+      setActiveJobId(null);
+      await refreshIdbState();
+      return;
+    }
+
     try {
       await apiFetch(`/api/v1/maintenance/${jobId}`, {
         method: 'PATCH',
-        body: JSON.stringify({
-          status,
-          workNotes: notesOverride,
-          checklist: checklistOverride,
-        }),
+        body: JSON.stringify(payload),
       });
       setStatusMessage(
         status === 'COMPLETED_PENDING_CHECK'
@@ -118,63 +149,96 @@ export function FieldWorkerView({
       loadJobs();
       onUpdated();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Update failed');
+      if (isLikelyNetworkOfflineError(err)) {
+        await enqueuePendingSubmission({
+          type: 'MAINTENANCE_UPDATE',
+          endpoint: `/api/v1/maintenance/${jobId}`,
+          method: 'PATCH',
+          payload,
+          waterPointId: jobObj?.waterPointId || offlineWpId,
+          waterPointName: jobObj?.waterPointName || jobObj?.waterPointId || jobId,
+          summary: `Job ${jobId} → ${status}`,
+        });
+        setStatusMessage(`Connectivity lost — queued maintenance update (${status}) in IndexedDB.`);
+        setActiveJobId(null);
+        await refreshIdbState();
+      } else {
+        setError(err instanceof Error ? err.message : 'Update failed');
+      }
     }
   };
 
-  const queueOfflineCheck = (e: React.FormEvent) => {
+  const handleOfflinePhotoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 1_800_000) {
+      setError('Offline inspection photo must be under 1.8MB.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setOfflinePhotoUrl(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const queueOfflineCheck = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!offlineNotes.trim()) return;
-    const item: OfflineFieldNote = {
-      localId: `off-${Date.now()}`,
+    setError(null);
+    const wp = cachedWaterPoints.find((w) => w.id === offlineWpId) || waterPoints.find((w) => w.id === offlineWpId);
+    await enqueuePendingSubmission({
+      type: 'FIELD_INSPECTION',
+      endpoint: '/api/v1/verifications',
+      method: 'POST',
+      payload: {
+        waterPointId: offlineWpId,
+        verificationType: 'ROUTINE_AUDIT',
+        outcome: offlineOutcome,
+        checklist: { offlineSynced: true },
+        photoUrl: offlinePhotoUrl,
+        notes: `[Offline Sync] ${offlineNotes.trim()}`,
+      },
       waterPointId: offlineWpId,
-      notes: offlineNotes.trim(),
-      outcome: offlineOutcome,
-      createdAt: new Date().toISOString(),
-    };
-    setOfflineQueue((q) => [item, ...q]);
+      waterPointName: wp?.name || offlineWpId,
+      summary: `${offlineOutcome.replace(/_/g, ' ')}: ${offlineNotes.trim()}`,
+    });
     setOfflineNotes('');
-    setStatusMessage('Inspection queued locally in browser offline storage.');
+    setOfflinePhotoUrl(null);
+    setStatusMessage('Inspection saved to IndexedDB offline queue (persists across reloads and restarts).');
+    await refreshIdbState();
   };
 
   const syncOfflineQueue = async () => {
     if (!canAccessField || offlineQueue.length === 0) return;
     setError(null);
     setStatusMessage(null);
-    const remaining: OfflineFieldNote[] = [];
-    let synced = 0;
-    let lastErrMsg: string | null = null;
-
-    for (const item of offlineQueue) {
-      try {
-        await apiFetch('/api/v1/verifications', {
-          method: 'POST',
-          body: JSON.stringify({
-            waterPointId: item.waterPointId,
-            verificationType: 'ROUTINE_AUDIT',
-            outcome: item.outcome,
-            checklist: { offlineSynced: true },
-            notes: `[Offline Sync] ${item.notes}`,
-          }),
-        });
-        synced++;
-      } catch (err) {
-        remaining.push(item);
-        lastErrMsg = err instanceof Error ? err.message : 'Server rejected inspection sync';
+    setSyncing(true);
+    try {
+      const result = await syncPendingSubmissions();
+      await refreshIdbState();
+      if (result.synced > 0) {
+        setStatusMessage(
+          result.remaining > 0
+            ? `Synchronized ${result.synced} IndexedDB item(s); ${result.remaining} failed and stayed queued.`
+            : `Synchronized ${result.synced} offline item(s) from IndexedDB to server.`
+        );
+        loadJobs();
+        onUpdated();
       }
+      if (result.remaining > 0) {
+        setError(result.lastError || 'Failed to synchronize queued IndexedDB submission(s).');
+      }
+    } finally {
+      setSyncing(false);
     }
-    setOfflineQueue(remaining);
-    if (synced > 0) {
-      setStatusMessage(
-        remaining.length > 0
-          ? `Synchronized ${synced} offline field inspection(s); ${remaining.length} failed and stayed queued.`
-          : `Synchronized ${synced} offline field inspection(s) to server.`
-      );
-      onUpdated();
-    }
-    if (remaining.length > 0) {
-      setError(lastErrMsg || 'Failed to synchronize queued offline inspection(s).');
-    }
+  };
+
+  const discardPendingItem = async (localId: string) => {
+    await removePendingSubmission(localId);
+    await refreshIdbState();
   };
 
   if (!canAccessField) {
@@ -209,11 +273,12 @@ export function FieldWorkerView({
         {offlineQueue.length > 0 && (
           <button
             type="button"
+            disabled={syncing}
             onClick={syncOfflineQueue}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg"
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg disabled:opacity-50"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Sync {offlineQueue.length} Offline Inspection(s)</span>
+            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+            <span>{syncing ? 'Syncing IndexedDB...' : `Sync ${offlineQueue.length} Queued Item(s)`}</span>
           </button>
         )}
       </div>
@@ -388,64 +453,151 @@ export function FieldWorkerView({
               </article>
             ))
           )}
+
+          {/* Cached Water Point Status (IndexedDB Offline Reference) */}
+          <section className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-3">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-center gap-2">
+                <Database className="w-4 h-4 text-sky-600" />
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                  Cached Water Point Status (IndexedDB)
+                </h2>
+              </div>
+              <span className="text-[11px] font-mono text-slate-500">
+                {cachedWaterPoints.length} cached{cachedSnapshotAt ? ` · ${new Date(cachedSnapshotAt).toLocaleTimeString()}` : ''}
+              </span>
+            </div>
+            <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+              {cachedWaterPoints.map((wp) => (
+                <div key={wp.id} className="py-2 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                      {wp.name}
+                    </div>
+                    <div className="text-[11px] text-slate-500 font-mono">
+                      {wp.code} · {wp.ward} · Score {wp.reliabilityScore}/100 ({wp.confidencePct}%)
+                    </div>
+                  </div>
+                  <StatusText status={wp.effectiveStatus} />
+                </div>
+              ))}
+            </div>
+          </section>
         </section>
 
-        {/* Offline Capture Module */}
-        <section className="lg:col-span-5 p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-4 h-fit">
-          <div>
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-              Offline Field Inspection Capture
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Store observations locally when cellular connectivity is unavailable, then synchronize with the server.
-            </p>
+        {/* IndexedDB Offline Capture & Sync Queue Module */}
+        <section className="lg:col-span-5 space-y-4 h-fit">
+          <div className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-4">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                Offline Field Inspection Capture (IndexedDB)
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Persists observations and photos in IndexedDB when cellular connectivity is unavailable, then syncs via Service Worker.
+              </p>
+            </div>
+
+            <form onSubmit={queueOfflineCheck} className="space-y-3 text-xs">
+              <div>
+                <label className="block font-medium mb-1">Water Point</label>
+                <select
+                  value={offlineWpId}
+                  onChange={(e) => setOfflineWpId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                >
+                  {(cachedWaterPoints.length > 0 ? cachedWaterPoints : waterPoints).map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.code} — {w.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Observed Field State</label>
+                <select
+                  value={offlineOutcome}
+                  onChange={(e) => setOfflineOutcome(e.target.value as typeof offlineOutcome)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                >
+                  <option value="OPERATIONAL_CONFIRMED">Operational Confirmed</option>
+                  <option value="DEGRADED_CONFIRMED">Degraded Flow Confirmed</option>
+                  <option value="FAILURE_CONFIRMED">Failure Confirmed</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Inspection Notes</label>
+                <textarea
+                  rows={2}
+                  required
+                  value={offlineNotes}
+                  onChange={(e) => setOfflineNotes(e.target.value)}
+                  placeholder="Valve pressure, tap condition..."
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium border border-slate-300 dark:border-slate-700 rounded-lg cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800">
+                  <Camera className="w-3.5 h-3.5" />
+                  <span>{offlinePhotoUrl ? 'Photo Cached in Queue' : 'Attach Offline Photo (Optional)'}</span>
+                  <input type="file" accept="image/png,image/jpeg,image/webp" onChange={handleOfflinePhotoChange} className="hidden" />
+                </label>
+              </div>
+              <button
+                type="submit"
+                className="w-full py-2 text-xs font-semibold text-slate-900 dark:text-white border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
+              >
+                Save to IndexedDB Queue ({offlineQueue.length} pending)
+              </button>
+            </form>
           </div>
 
-          <form onSubmit={queueOfflineCheck} className="space-y-3 text-xs">
-            <div>
-              <label className="block font-medium mb-1">Water Point</label>
-              <select
-                value={offlineWpId}
-                onChange={(e) => setOfflineWpId(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-              >
-                {waterPoints.map((w) => (
-                  <option key={w.id} value={w.id}>
-                    {w.code} — {w.name}
-                  </option>
+          {offlineQueue.length > 0 && (
+            <div className="p-5 rounded-xl border border-amber-200 dark:border-amber-900 bg-white dark:bg-slate-900 space-y-3 text-xs">
+              <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800">
+                <h3 className="font-semibold text-slate-900 dark:text-white">
+                  Pending IndexedDB Sync Queue ({offlineQueue.length})
+                </h3>
+                <button
+                  type="button"
+                  disabled={syncing}
+                  onClick={syncOfflineQueue}
+                  className="text-sky-700 dark:text-sky-400 font-semibold hover:underline"
+                >
+                  Sync All
+                </button>
+              </div>
+              <div className="space-y-2 max-h-60 overflow-y-auto">
+                {offlineQueue.map((item) => (
+                  <div key={item.localId} className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {item.waterPointName}
+                      </span>
+                      <span className="font-mono text-[10px] text-amber-700 dark:text-amber-400">
+                        {item.type} · {item.syncStatus}
+                      </span>
+                    </div>
+                    <p className="text-slate-600 dark:text-slate-400">{item.summary}</p>
+                    {item.lastError && (
+                      <p className="text-[11px] text-rose-600 dark:text-rose-400">{item.lastError}</p>
+                    )}
+                    <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 pt-1">
+                      <span>{new Date(item.createdAt).toLocaleString()}</span>
+                      <button
+                        type="button"
+                        onClick={() => discardPendingItem(item.localId)}
+                        aria-label={`Remove pending item ${item.localId}`}
+                        className="inline-flex items-center gap-1 text-rose-600 hover:underline"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Remove</span>
+                      </button>
+                    </div>
+                  </div>
                 ))}
-              </select>
+              </div>
             </div>
-            <div>
-              <label className="block font-medium mb-1">Observed Field State</label>
-              <select
-                value={offlineOutcome}
-                onChange={(e) => setOfflineOutcome(e.target.value as typeof offlineOutcome)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-              >
-                <option value="OPERATIONAL_CONFIRMED">Operational Confirmed</option>
-                <option value="DEGRADED_CONFIRMED">Degraded Flow Confirmed</option>
-                <option value="FAILURE_CONFIRMED">Failure Confirmed</option>
-              </select>
-            </div>
-            <div>
-              <label className="block font-medium mb-1">Inspection Notes</label>
-              <textarea
-                rows={2}
-                required
-                value={offlineNotes}
-                onChange={(e) => setOfflineNotes(e.target.value)}
-                placeholder="Valve pressure, tap condition..."
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-              />
-            </div>
-            <button
-              type="submit"
-              className="w-full py-2 text-xs font-semibold text-slate-900 dark:text-white border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
-            >
-              Save to Offline Queue ({offlineQueue.length} pending)
-            </button>
-          </form>
+          )}
         </section>
       </div>
     </div>

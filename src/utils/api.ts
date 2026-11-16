@@ -64,6 +64,7 @@ export function connectRealtimeSocket(onEvent: (event: string, payload: unknown)
 
   const connect = () => {
     if (closedByUser) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}/ws`;
     ws = new WebSocket(wsUrl);
@@ -80,16 +81,28 @@ export function connectRealtimeSocket(onEvent: (event: string, payload: unknown)
     };
 
     ws.onclose = () => {
-      if (!closedByUser) {
+      if (!closedByUser && (typeof navigator === 'undefined' || navigator.onLine)) {
         reconnectTimer = window.setTimeout(connect, 3500);
       }
     };
   };
 
+  const handleOnline = () => {
+    if (!closedByUser && (!ws || ws.readyState === WebSocket.CLOSED)) {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      connect();
+    }
+  };
+
+  window.addEventListener('online', handleOnline);
   connect();
 
   return () => {
     closedByUser = true;
+    window.removeEventListener('online', handleOnline);
     if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
     if (ws && ws.readyState === WebSocket.OPEN) ws.close();
   };
