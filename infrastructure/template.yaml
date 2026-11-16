@@ -1,9 +1,12 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  NEERTRACE INDIA - Serverless Civic Drinking-Water Reliability Platform (Mysuru Pilot).
-  AWS Free Tier-oriented architecture using Cognito, API Gateway HTTP API, Lambda,
-  DynamoDB (Pay-Per-Request), S3 Private Evidence Bucket, EventBridge, SQS DLQ, and CloudWatch.
+  NEERTRACE INDIA - Target AWS Serverless Blueprint (Mysuru Pilot).
+  Defines Cognito, API Gateway HTTP API, Lambda, DynamoDB (Pay-Per-Request),
+  S3 Private Evidence Bucket, EventBridge, SQS DLQ, and CloudWatch resources.
+  NOTE: Current runtime runs Express + SQLite in server.ts; serverless ../backend/
+  Lambda handlers (dist-lambda/api.handler, dist-lambda/freshness.handler) must be
+  built before executing sam build / sam deploy.
 
 Parameters:
   Environment:

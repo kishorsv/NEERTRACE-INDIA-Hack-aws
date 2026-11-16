@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Camera, CheckCircle2, MapPin, ShieldAlert } from 'lucide-react';
 import type {
   AlternativeWaterPoint,
@@ -51,6 +51,11 @@ export function CitizenReportView({
     evaluation: { confidence: number; flags: string[]; status: string };
   } | null>(null);
   const [myReports, setMyReports] = useState<ReportRecord[]>([]);
+  const draftIdempotencyKeyRef = useRef<string>('');
+
+  useEffect(() => {
+    draftIdempotencyKeyRef.current = '';
+  }, [waterPointId, category, description]);
 
   useEffect(() => {
     if (preselectedWaterPointId) {
@@ -127,7 +132,10 @@ export function CitizenReportView({
     setError(null);
     setSubmitting(true);
     try {
-      const idempotencyKey = `idem-${currentUser.id}-${waterPointId}-${Date.now()}`;
+      if (!draftIdempotencyKeyRef.current) {
+        draftIdempotencyKeyRef.current = `idem-${currentUser.id}-${waterPointId}-${Date.now()}`;
+      }
+      const idempotencyKey = draftIdempotencyKeyRef.current;
       const res = await apiFetch<{
         report: ReportRecord;
         incident: IncidentRecord | null;
@@ -146,6 +154,7 @@ export function CitizenReportView({
           clientTimestampIso: new Date().toISOString(),
         }),
       });
+      draftIdempotencyKeyRef.current = '';
       setResult(res);
       setDescription('');
       setPhotoUrl(null);

@@ -25,7 +25,6 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
   const [ward, setWard] = useState('Ward 24 - Devaraja');
   const [resetToken, setResetToken] = useState('');
   const [newPassword, setNewPassword] = useState('');
-  const [generatedTokenHint, setGeneratedTokenHint] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -94,20 +93,13 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
     setMessage(null);
     setLoading(true);
     try {
-      const data = await apiFetch<{ message: string; pilotResetToken?: string }>(
-        '/api/v1/auth/forgot-password',
-        {
-          method: 'POST',
-          body: JSON.stringify({ email }),
-        }
-      );
+      const data = await apiFetch<{ message: string }>('/api/v1/auth/forgot-password', {
+        method: 'POST',
+        body: JSON.stringify({ email }),
+      });
       setMessage(data.message);
-      if (data.pilotResetToken) {
-        setGeneratedTokenHint(data.pilotResetToken);
-        setResetToken(data.pilotResetToken);
-      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Reset request failed');
+      setError(err instanceof Error ? err.message : 'Reset request unavailable');
     } finally {
       setLoading(false);
     }
@@ -366,44 +358,46 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
               </button>
             </form>
 
-            {generatedTokenHint && (
-              <form onSubmit={handleReset} className="space-y-3 pt-3 border-t border-slate-200 dark:border-slate-800">
-                <div>
-                  <label htmlFor="reset-token" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Reset Token
-                  </label>
-                  <input
-                    id="reset-token"
-                    type="text"
-                    required
-                    value={resetToken}
-                    onChange={(e) => setResetToken(e.target.value)}
-                    className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="reset-pass" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    New Password
-                  </label>
-                  <input
-                    id="reset-pass"
-                    type="password"
-                    required
-                    minLength={6}
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  disabled={loading}
-                  className="w-full py-2 px-4 text-xs font-medium text-white bg-sky-700 hover:bg-sky-800 rounded-lg"
-                >
-                  Confirm New Password
-                </button>
-              </form>
-            )}
+            <form onSubmit={handleReset} className="space-y-3 pt-3 border-t border-slate-200 dark:border-slate-800">
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Enter the reset token received via configured SMTP/SES email to set a new password.
+              </p>
+              <div>
+                <label htmlFor="reset-token" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Reset Token
+                </label>
+                <input
+                  id="reset-token"
+                  type="text"
+                  required
+                  value={resetToken}
+                  onChange={(e) => setResetToken(e.target.value)}
+                  placeholder="Paste emailed reset token"
+                  className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label htmlFor="reset-pass" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  New Password
+                </label>
+                <input
+                  id="reset-pass"
+                  type="password"
+                  required
+                  minLength={6}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full py-2 px-4 text-xs font-medium text-white bg-sky-700 hover:bg-sky-800 rounded-lg"
+              >
+                Confirm New Password
+              </button>
+            </form>
           </div>
         )}
       </div>

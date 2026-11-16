@@ -18,19 +18,25 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-      - run: npm ci
+      - run: npm install
       - run: npm run lint
       - run: npm test
       - run: npm run build
 
   deploy-aws:
     needs: verify
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    # Guarded so main branch pushes do not attempt AWS provisioning until serverless backend/ handlers & AWS OIDC role are configured.
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.AWS_DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment: production
     steps:
       - uses: actions/checkout@v4
+      - name: Verify Lambda deployment bundle exists
+        run: |
+          if [ ! -d backend/dist-lambda ]; then
+            echo "Missing backend/dist-lambda Lambda handlers required by infrastructure/template.yaml."
+            exit 1
+          fi
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_OIDC_DEPLOY_ROLE_ARN }}

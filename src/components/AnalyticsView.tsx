@@ -40,8 +40,11 @@ export function AnalyticsView() {
   const [rel, setRel] = useState<ReliabilityAnalytics | null>(null);
   const [rest, setRest] = useState<RestorationAnalytics | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
+  const loadAnalytics = () => {
+    setLoading(true);
+    setError(null);
     Promise.all([
       apiFetch<ReliabilityAnalytics>('/api/v1/analytics/reliability'),
       apiFetch<RestorationAnalytics>('/api/v1/analytics/restoration'),
@@ -50,11 +53,33 @@ export function AnalyticsView() {
         setRel(r1);
         setRest(r2);
       })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Failed to load reliability analytics');
+      })
       .finally(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    loadAnalytics();
   }, []);
 
-  if (loading || !rel || !rest) {
+  if (loading) {
     return <p className="text-xs text-slate-500 py-8">Loading reliability analytics from database...</p>;
+  }
+
+  if (error || !rel || !rest) {
+    return (
+      <div className="p-5 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/30 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-3">
+        <span>{error || 'Analytics data unavailable.'}</span>
+        <button
+          type="button"
+          onClick={loadAnalytics}
+          className="px-3 py-1.5 rounded-lg bg-rose-700 text-white font-semibold hover:bg-rose-800 shrink-0"
+        >
+          Retry
+        </button>
+      </div>
+    );
   }
 
   const maxCategoryCount = Math.max(1, ...Object.values(rel.categoryCounts));

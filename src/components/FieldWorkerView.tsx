@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Navigation, RefreshCw, Wrench } from 'lucide-react';
-import type { MaintenanceJob, UserRecord, WaterPoint } from '../../shared/types';
+import { Navigation, Radio, RefreshCw, Wrench } from 'lucide-react';
+import type { MaintenanceJob, ProximityAlertMatch, UserRecord, WaterPoint } from '../../shared/types';
 import { apiFetch } from '../utils/api';
 
 const OFFLINE_QUEUE_KEY = 'neertrace_field_offline_queue';
@@ -16,6 +16,11 @@ interface OfflineFieldNote {
 interface FieldWorkerViewProps {
   waterPoints: WaterPoint[];
   currentUser: UserRecord | null;
+  proximityEnabled: boolean;
+  nearestHighUrgencyMeters: number | null;
+  activeInsideAlerts: ProximityAlertMatch[];
+  onToggleProximityWatch: () => void;
+  onOpenNotifications: () => void;
   onRequireAuth: () => void;
   onUpdated: () => void;
 }
@@ -23,6 +28,11 @@ interface FieldWorkerViewProps {
 export function FieldWorkerView({
   waterPoints,
   currentUser,
+  proximityEnabled,
+  nearestHighUrgencyMeters,
+  activeInsideAlerts,
+  onToggleProximityWatch,
+  onOpenNotifications,
   onRequireAuth,
   onUpdated,
 }: FieldWorkerViewProps) {
@@ -188,6 +198,45 @@ export function FieldWorkerView({
             <span>Sync {offlineQueue.length} Offline Inspection(s)</span>
           </button>
         )}
+      </div>
+
+      {/* Field Proximity Guard (500m High-Urgency Failure Alert) */}
+      <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-start gap-3">
+          <Radio className={`w-4 h-4 mt-0.5 shrink-0 ${proximityEnabled ? 'text-emerald-600' : 'text-slate-400'}`} />
+          <div className="text-xs">
+            <div className="font-semibold text-slate-900 dark:text-white">
+              Field Patrol 500m High-Urgency Alert {proximityEnabled ? '— Active' : '— Standby'}
+            </div>
+            <div className="text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+              {activeInsideAlerts.length > 0
+                ? `${activeInsideAlerts.length} High-Urgency failure(s) currently within 500m (${activeInsideAlerts[0].waterPointName}, ${activeInsideAlerts[0].distanceMeters}m).`
+                : nearestHighUrgencyMeters !== null
+                  ? `Nearest open High-Urgency failure: ${nearestHighUrgencyMeters >= 1000 ? `${(nearestHighUrgencyMeters / 1000).toFixed(2)} km` : `${nearestHighUrgencyMeters} m`}.`
+                  : 'Automatically pushes dispatch alerts when entering 500m of any High or Critical failure.'}
+            </div>
+          </div>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenNotifications}
+            className="px-3 py-1.5 text-xs font-medium border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800"
+          >
+            Test / Details
+          </button>
+          <button
+            type="button"
+            onClick={onToggleProximityWatch}
+            className={`px-3 py-1.5 text-xs font-semibold rounded-lg ${
+              proximityEnabled
+                ? 'bg-emerald-700 text-white hover:bg-emerald-800'
+                : 'bg-sky-700 text-white hover:bg-sky-800'
+            }`}
+          >
+            {proximityEnabled ? 'Pause Watch' : 'Start 500m Watch'}
+          </button>
+        </div>
       </div>
 
       {error && (

@@ -230,3 +230,183 @@ test('authentication, role isolation, and full Mysuru 13-step incident-to-restor
   const wpAfter = proofRes.json.waterPoint as { effectiveStatus: string };
   assert.equal(wpAfter.effectiveStatus, 'OPERATIONAL');
 });
+
+test('background 500m proximity check persists push notification for field worker on entry and deduplicates', async () => {
+  const fwLogin = await api('/api/v1/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'mahesh.field@neertrace.in', password: 'Neertrace@2026' }),
+  });
+  assert.equal(fwLogin.status, 200);
+  const fwToken = String(fwLogin.json.token);
+
+  // 1. Outside 500m (at K.R. Circle ~817m from Suburb Bus Stand HIGH incident)
+  const farCheck = await api('/api/v1/notifications/proximity-check', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${fwToken}`,
+    },
+    body: JSON.stringify({
+      latitude: 12.3078,
+      longitude: 76.6528,
+      insideIncidentIds: [],
+    }),
+  });
+  assert.equal(farCheck.status, 200);
+  assert.equal((farCheck.json.triggeredAlerts as unknown[]).length, 0);
+  assert.equal(farCheck.json.persistedNotificationsCount, 0);
+
+  // 2. Enter within 500m of Suburb KSRTC Bus Stand Standpost (~110m away)
+  const enterCheck = await api('/api/v1/notifications/proximity-check', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${fwToken}`,
+    },
+    body: JSON.stringify({
+      latitude: 12.3125,
+      longitude: 76.6572,
+      insideIncidentIds: [],
+    }),
+  });
+  assert.equal(enterCheck.status, 200);
+  const triggered = enterCheck.json.triggeredAlerts as Array<{ waterPointId: string; distanceMeters: number }>;
+  assert.ok(triggered.length >= 1);
+  assert.ok(triggered[0].distanceMeters <= 500);
+  assert.ok(Number(enterCheck.json.persistedNotificationsCount) >= 1);
+
+  // 3. Notification appears in user's GET /api/v1/notifications feed
+  const notifsRes = await api('/api/v1/notifications', {
+    headers: { Authorization: `Bearer ${fwToken}` },
+  });
+  assert.equal(notifsRes.status, 200);
+  const notifs = notifsRes.json.notifications as Array<{ type: string }>;
+  assert.ok(notifs.some((n) => n.type === 'HIGH_URGENCY_PROXIMITY'));
+
+  // 4. Subsequent check within cooldown deduplicates server-side even with empty insideIncidentIds
+  const repeatCheck = await api('/api/v1/notifications/proximity-check', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${fwToken}`,
+    },
+    body: JSON.stringify({
+      latitude: 12.3125,
+      longitude: 76.6572,
+      insideIncidentIds: [],
+    }),
+  });
+  assert.equal(repeatCheck.status, 200);
+  assert.equal((repeatCheck.json.triggeredAlerts as unknown[]).length, 0);
+  assert.equal(repeatCheck.json.persistedNotificationsCount, 0);
+});
+
+test('P0 security & integrity guards: forgot-password, notification IDOR, input bounds, cascade delete, and CSV formula safety', async () => {
+  // 1. Forgot-password must never leak reset tokens in response body
+  const forgotRes = await api('/api/v1/auth/forgot-password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'kavitha.admin@neertrace.in' }),
+  });
+  assert.equal(forgotRes.status, 501);
+  assert.equal(forgotRes.json.pilotResetToken, undefined);
+
+  // 2. Notification IDOR: citizen cannot mark Field Worker's job notification as read
+  const citLogin = await api('/api/v1/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'ananya.citizen@neertrace.in', password: 'Neertrace@2026' }),
+  });
+  const citToken = String(citLogin.json.token);
+
+  const idorRead = await api('/api/v1/notifications/not-02/read', {
+    method: 'PATCH',
+    headers: { Authorization: `Bearer ${citToken}` },
+  });
+  assert.equal(idorRead.status, 403);
+
+  // 3. Coordinate & telemetry bounds + nonexistent waterPointId 404 guards
+  const adminLogin = await api('/api/v1/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'kavitha.admin@neertrace.in', password: 'Neertrace@2026' }),
+  });
+  const adminToken = String(adminLogin.json.token);
+
+  const badCoordRes = await api('/api/v1/water-points', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({
+      name: 'Invalid Coord Kiosk',
+      address: 'Mysuru',
+      latitude: 199,
+      longitude: 76.6,
+    }),
+  });
+  assert.equal(badCoordRes.status, 400);
+
+  const missingTelRes = await api('/api/v1/telemetry', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ waterPointId: 'wp-does-not-exist', flowLpm: 8, pressureBar: 1.5 }),
+  });
+  assert.equal(missingTelRes.status, 404);
+
+  const negTelRes = await api('/api/v1/telemetry', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ waterPointId: 'wp-mys-01', flowLpm: -2, pressureBar: 1.0 }),
+  });
+  assert.equal(negTelRes.status, 400);
+
+  const missingIncRes = await api('/api/v1/incidents', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ waterPointId: 'wp-does-not-exist', title: 'Missing', summary: 'Should fail 404' }),
+  });
+  assert.equal(missingIncRes.status, 404);
+
+  // 4. Create water point with formula-like name, verify CSV export escapes leading '=', add incident, then cascade delete
+  const createRes = await api('/api/v1/water-points', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({
+      name: '=CMD() Test Kiosk',
+      address: 'Mysuru Pilot',
+      ward: 'Ward 24 - Devaraja',
+      latitude: 12.311,
+      longitude: 76.651,
+    }),
+  });
+  assert.equal(createRes.status, 201);
+  const createdWpId = (createRes.json.waterPoint as { id: string }).id;
+
+  const csvRes = await fetch(`${baseUrl}/api/v1/analytics/export.csv`);
+  assert.equal(csvRes.status, 200);
+  const csvBody = await csvRes.text();
+  assert.ok(csvBody.includes(`"'=CMD() Test Kiosk"`), 'CSV export must neutralize leading formula characters');
+
+  const incCreateRes = await api('/api/v1/incidents', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({
+      waterPointId: createdWpId,
+      title: 'Test Cascade Failure',
+      summary: 'Created to verify cascade deletion cleanup.',
+    }),
+  });
+  assert.equal(incCreateRes.status, 201);
+  const createdIncId = (incCreateRes.json.incident as { id: string }).id;
+
+  const delRes = await api(`/api/v1/water-points/${createdWpId}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(delRes.status, 200);
+
+  const incsAfter = await api('/api/v1/incidents');
+  const allIncs = incsAfter.json.incidents as Array<{ id: string }>;
+  assert.ok(!allIncs.some((i) => i.id === createdIncId), 'Deleted water point child incidents must be cascade removed');
+});
+

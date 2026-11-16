@@ -6,11 +6,13 @@ import fs from 'fs';
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import { createServer as createViteServer } from 'vite';
 import {
   ALLOWED_INCIDENT_TRANSITIONS,
+  DEFAULT_PROXIMITY_COOLDOWN_MS,
+  DEFAULT_PROXIMITY_RADIUS_METERS,
   computeReliabilityAssessment,
   detectStatisticalAnomalies,
+  evaluateProximityAlerts,
   evaluateReportSubmission,
   evaluateRestorationProof,
   findVerifiedAlternatives,
@@ -35,7 +37,22 @@ import { importVerifiedDataset, syncMysuruOsmWaterPoints, type ManualImportItem 
 import { analyzeWaterPointIntelligence } from './server/ai';
 import { attachRealtimeWebSocket, broadcastRealtimeEvent } from './server/realtime';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'neertrace-mysuru-pilot-dev-secret-2026';
+function resolveJwtSecret(): string {
+  const configured = process.env.JWT_SECRET?.trim();
+  const isPlaceholder = !configured || configured === 'CHANGE_ME_IN_PRODUCTION';
+  if (process.env.NODE_ENV === 'production') {
+    if (isPlaceholder || configured.length < 16) {
+      throw new Error('FATAL: JWT_SECRET environment variable must be configured (>=16 chars) in production.');
+    }
+    return configured;
+  }
+  if (!isPlaceholder) {
+    return configured;
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
+
+const JWT_SECRET = resolveJwtSecret();
 
 interface AuthPayload {
   id: string;
@@ -166,7 +183,19 @@ function createNotification(
     VALUES (?, ?, ?, ?, ?, ?, ?, 'DELIVERED', 0, 0, ?, ?)
   `).run(id, userId, targetRole, type, title, message, entityId, expiresAt, nowIso);
   const row = db.prepare('SELECT * FROM notifications WHERE id = ?').get(id) as Record<string, unknown>;
-  broadcastRealtimeEvent('notification:created', rowToNotification(row));
+  const notif = rowToNotification(row);
+  // Only broadcast full notification payload for public system-wide notices; keep user/role-targeted payloads private
+  if (notif.targetRole === 'ALL' && !notif.userId) {
+    broadcastRealtimeEvent('notification:created', notif);
+  } else {
+    broadcastRealtimeEvent('notification:created', {
+      id: notif.id,
+      targetRole: notif.targetRole,
+      type: notif.type,
+      hasTargetUser: Boolean(notif.userId),
+      createdAt: notif.createdAt,
+    });
+  }
 }
 
 function validatePhotoDataUrl(photoUrl: unknown): string | null {
@@ -328,11 +357,24 @@ export function createApp() {
 
   app.post('/api/v1/auth/forgot-password', rateLimit(15), (req: AuthedRequest, res: Response) => {
     const { email } = req.body as { email?: string };
-    if (!email) return res.status(400).json({ error: 'Email is required.' });
+    if (!email || !email.includes('@')) {
+      return res.status(400).json({ error: 'Valid email address is required.', requestId: req.requestId });
+    }
+    const mailTransportConfigured = Boolean(
+      (process.env.SMTP_HOST && process.env.SMTP_FROM) || process.env.SES_FROM_EMAIL
+    );
+    if (!mailTransportConfigured) {
+      return res.status(501).json({
+        error:
+          'Password reset email delivery is not configured (SMTP_HOST/SMTP_FROM or SES_FROM_EMAIL required). Contact a Super Administrator for account recovery.',
+        smtpConfigured: false,
+        requestId: req.requestId,
+      });
+    }
     const cleanEmail = email.trim().toLowerCase();
     const user = db.prepare('SELECT id FROM users WHERE email = ?').get(cleanEmail);
-    const token = crypto.randomBytes(16).toString('hex');
     if (user) {
+      const token = crypto.randomBytes(24).toString('hex');
       db.prepare('INSERT INTO password_resets (token, email, expiresAt, used) VALUES (?, ?, ?, 0)').run(
         token,
         cleanEmail,
@@ -340,9 +382,8 @@ export function createApp() {
       );
     }
     res.json({
-      message: 'If the email is registered, a password reset token has been generated.',
-      // Returned in pilot mode so user can complete the reset flow without an external SMTP server
-      pilotResetToken: user ? token : undefined,
+      message: 'If the email is registered, a password reset link has been dispatched via configured mail transport.',
+      smtpConfigured: true,
     });
   });
 
@@ -459,8 +500,23 @@ export function createApp() {
         operatingSchedule?: string;
         verificationStatus?: string;
       };
-      if (!name || !address || typeof latitude !== 'number' || typeof longitude !== 'number') {
-        return res.status(400).json({ error: 'Name, address, latitude, and longitude are required.' });
+      if (
+        !name ||
+        !name.trim() ||
+        !address ||
+        !address.trim() ||
+        typeof latitude !== 'number' ||
+        typeof longitude !== 'number' ||
+        !Number.isFinite(latitude) ||
+        !Number.isFinite(longitude) ||
+        latitude < -90 ||
+        latitude > 90 ||
+        longitude < -180 ||
+        longitude > 180
+      ) {
+        return res.status(400).json({
+          error: 'Valid name, address, latitude (-90..90), and longitude (-180..180) are required.',
+        });
       }
       const id = `wp-${crypto.randomUUID().slice(0, 8)}`;
       const code = `MYS-REG-${String(Date.now()).slice(-4)}`;
@@ -519,6 +575,15 @@ export function createApp() {
         reason?: string;
       };
 
+      const validStatuses: WaterPointStatus[] = ['OPERATIONAL', 'DEGRADED', 'UNAVAILABLE', 'MAINTENANCE', 'UNKNOWN'];
+      if (adminVerifiedStatus && !validStatuses.includes(adminVerifiedStatus)) {
+        return res.status(400).json({ error: 'Invalid adminVerifiedStatus value.' });
+      }
+      const validVerificationStatuses = ['OFFICIAL_VERIFIED', 'FIELD_VERIFIED', 'OSM_DISCOVERY', 'COMMUNITY_CANDIDATE'];
+      if (verificationStatus && !validVerificationStatuses.includes(verificationStatus)) {
+        return res.status(400).json({ error: 'Invalid verificationStatus value.' });
+      }
+
       const nowIso = new Date().toISOString();
       db.prepare(`
         UPDATE water_points
@@ -566,8 +631,18 @@ export function createApp() {
     (req: AuthedRequest, res: Response) => {
       const existing = db.prepare('SELECT id, code FROM water_points WHERE id = ?').get(req.params.id) as { id: string; code: string } | undefined;
       if (!existing) return res.status(404).json({ error: 'Water point not found' });
-      db.prepare('DELETE FROM water_points WHERE id = ?').run(req.params.id);
-      recordAudit(req.user!, 'WATER_POINT_DELETED', 'WATER_POINT', req.params.id, 'Removed by Super Admin', { code: existing.code }, req.requestId!);
+
+      const deleteCascade = db.transaction((wpId: string) => {
+        db.prepare('DELETE FROM maintenance_jobs WHERE waterPointId = ?').run(wpId);
+        db.prepare('DELETE FROM verification_records WHERE waterPointId = ?').run(wpId);
+        db.prepare('DELETE FROM device_telemetry WHERE waterPointId = ?').run(wpId);
+        db.prepare('DELETE FROM reports WHERE waterPointId = ?').run(wpId);
+        db.prepare('DELETE FROM incidents WHERE waterPointId = ?').run(wpId);
+        db.prepare('DELETE FROM water_points WHERE id = ?').run(wpId);
+      });
+      deleteCascade(req.params.id);
+
+      recordAudit(req.user!, 'WATER_POINT_DELETED', 'WATER_POINT', req.params.id, 'Removed by Super Admin (cascade cleaned child records)', { code: existing.code }, req.requestId!);
       broadcastRealtimeEvent('water_point:updated', { deletedId: req.params.id });
       res.json({ deleted: true, id: req.params.id });
     }
@@ -834,8 +909,13 @@ export function createApp() {
     authenticateToken,
     requireRole('OPS_MANAGER', 'SUPER_ADMIN'),
     (req: AuthedRequest, res: Response) => {
+      const existing = db.prepare('SELECT id FROM reports WHERE id = ?').get(req.params.id);
+      if (!existing) return res.status(404).json({ error: 'Report not found.' });
       const { status, reason } = req.body as { status?: string; reason?: string };
-      if (!status) return res.status(400).json({ error: 'New moderation status required.' });
+      const allowedStatuses = ['ACCEPTED', 'MODERATED', 'DUPLICATE_SUPPRESSED', 'SUSPECTED'];
+      if (!status || !allowedStatuses.includes(status)) {
+        return res.status(400).json({ error: 'Valid moderation status required.' });
+      }
       db.prepare('UPDATE reports SET status = ? WHERE id = ?').run(status, req.params.id);
       recordAudit(req.user!, 'REPORT_MODERATED', 'REPORT', req.params.id, reason || 'Report moderated', { status }, req.requestId!);
       const row = db.prepare('SELECT * FROM reports WHERE id = ?').get(req.params.id) as Record<string, unknown>;
@@ -874,8 +954,12 @@ export function createApp() {
         title?: string;
         summary?: string;
       };
-      if (!waterPointId || !title || !summary) {
+      if (!waterPointId || !title || !title.trim() || !summary || !summary.trim()) {
         return res.status(400).json({ error: 'waterPointId, title, and summary are required.' });
+      }
+      const wpExists = db.prepare('SELECT id FROM water_points WHERE id = ?').get(waterPointId);
+      if (!wpExists) {
+        return res.status(404).json({ error: 'Water point not found' });
       }
       const id = `inc-${crypto.randomUUID().slice(0, 8)}`;
       const nowIso = new Date().toISOString();
@@ -1348,21 +1432,143 @@ export function createApp() {
     }
   );
 
-  // --- NOTIFICATIONS ---
+  // --- NOTIFICATIONS & PROXIMITY ALERTS ---
   app.get('/api/v1/notifications', optionalAuth, (req: AuthedRequest, res: Response) => {
     const role = req.user?.role || 'CITIZEN';
     const userId = req.user?.id || '';
     const rows = db
       .prepare(`
         SELECT * FROM notifications
-        WHERE targetRole = 'ALL' OR targetRole = ? OR userId = ?
+        WHERE (userId IS NOT NULL AND userId = ?)
+           OR (userId IS NULL AND (targetRole = 'ALL' OR targetRole = ?))
         ORDER BY createdAt DESC LIMIT 40
       `)
-      .all(role, userId) as Record<string, unknown>[];
+      .all(userId, role) as Record<string, unknown>[];
     res.json({ notifications: rows.map(rowToNotification) });
   });
 
-  app.patch('/api/v1/notifications/:id/read', authenticateToken, (req: Request, res: Response) => {
+  app.post('/api/v1/notifications/proximity-check', optionalAuth, rateLimit(60), (req: AuthedRequest, res: Response) => {
+    const { latitude, longitude, insideIncidentIds, radiusMeters } = req.body as {
+      latitude?: number;
+      longitude?: number;
+      insideIncidentIds?: string[];
+      radiusMeters?: number;
+    };
+
+    if (
+      typeof latitude !== 'number' ||
+      typeof longitude !== 'number' ||
+      Number.isNaN(latitude) ||
+      Number.isNaN(longitude) ||
+      latitude < -90 ||
+      latitude > 90 ||
+      longitude < -180 ||
+      longitude > 180
+    ) {
+      return res.status(400).json({ error: 'Valid latitude (-90..90) and longitude (-180..180) are required.' });
+    }
+
+    const effectiveRadius =
+      typeof radiusMeters === 'number' && radiusMeters >= 100 && radiusMeters <= 2000
+        ? Math.round(radiusMeters)
+        : DEFAULT_PROXIMITY_RADIUS_METERS;
+
+    const waterPoints = (db.prepare('SELECT * FROM water_points').all() as Record<string, unknown>[]).map(rowToWaterPoint);
+    const incidents = (
+      db
+        .prepare(`SELECT i.*, wp.name as waterPointName, wp.ward as ward FROM incidents i LEFT JOIN water_points wp ON wp.id = i.waterPointId WHERE i.stage != 'RESOLVED'`)
+        .all() as Record<string, unknown>[]
+    ).map(rowToIncident);
+
+    const nowMs = Date.now();
+    const lastAlertedAtByIncident: Record<string, number> = {};
+
+    if (req.user) {
+      const cutoffIso = new Date(nowMs - DEFAULT_PROXIMITY_COOLDOWN_MS).toISOString();
+      const recentRows = db
+        .prepare(`
+          SELECT entityId, createdAt FROM notifications
+          WHERE userId = ? AND type = 'HIGH_URGENCY_PROXIMITY' AND createdAt >= ?
+        `)
+        .all(req.user.id, cutoffIso) as Array<{ entityId: string | null; createdAt: string }>;
+      for (const r of recentRows) {
+        if (r.entityId) {
+          const ts = Date.parse(r.createdAt);
+          if (!Number.isNaN(ts)) {
+            lastAlertedAtByIncident[r.entityId] = Math.max(lastAlertedAtByIncident[r.entityId] ?? 0, ts);
+          }
+        }
+      }
+    }
+
+    const evalResult = evaluateProximityAlerts({
+      latitude,
+      longitude,
+      incidents,
+      waterPoints,
+      insideIncidentIds: Array.isArray(insideIncidentIds) ? insideIncidentIds : [],
+      lastAlertedAtByIncident,
+      radiusMeters: effectiveRadius,
+      nowMs,
+    });
+
+    let persistedNotificationsCount = 0;
+
+    if (req.user && evalResult.triggeredAlerts.length > 0) {
+      for (const alert of evalResult.triggeredAlerts) {
+        const nearestAlt = alert.alternatives[0];
+        const isFieldStaff =
+          req.user.role === 'FIELD_WORKER' ||
+          req.user.role === 'OPS_MANAGER' ||
+          req.user.role === 'SUPER_ADMIN';
+
+        const title = `${alert.severity === 'CRITICAL' ? 'Critical' : 'High-Urgency'} Failure Within ${alert.distanceMeters}m: ${alert.waterPointName}`;
+        const message = isFieldStaff
+          ? `${alert.title} (${alert.ward}, ${alert.distanceMeters}m away). Stage: ${alert.stage}. Site ready for inspection or repair dispatch.`
+          : nearestAlt
+            ? `${alert.title} (${alert.distanceMeters}m away). Nearest verified operational alternative: ${nearestAlt.waterPoint.name} (${nearestAlt.distanceMeters}m).`
+            : `${alert.title} (${alert.distanceMeters}m away). Check Live Map for operational alternatives.`;
+
+        createNotification(
+          req.user.role,
+          req.user.id,
+          'HIGH_URGENCY_PROXIMITY',
+          title,
+          message,
+          alert.incidentId
+        );
+        persistedNotificationsCount++;
+
+        recordAudit(
+          req.user,
+          'PROXIMITY_ALERT_TRIGGERED',
+          'INCIDENT',
+          alert.incidentId,
+          `Entered ${effectiveRadius}m geofence (${alert.distanceMeters}m from ${alert.waterPointName})`,
+          { waterPointId: alert.waterPointId, distanceMeters: alert.distanceMeters, severity: alert.severity },
+          req.requestId!
+        );
+      }
+    }
+
+    res.json({
+      radiusMeters: effectiveRadius,
+      triggeredAlerts: evalResult.triggeredAlerts,
+      activeInsideAlerts: evalResult.activeInsideAlerts,
+      nextInsideIncidentIds: evalResult.nextInsideIncidentIds,
+      nearestHighUrgencyDistanceMeters: evalResult.nearestHighUrgencyDistanceMeters,
+      persistedNotificationsCount,
+    });
+  });
+
+  app.patch('/api/v1/notifications/:id/read', authenticateToken, (req: AuthedRequest, res: Response) => {
+    const row = db.prepare('SELECT * FROM notifications WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!row) return res.status(404).json({ error: 'Notification not found.' });
+    const notif = rowToNotification(row);
+    const isOwner = notif.userId ? notif.userId === req.user!.id : notif.targetRole === 'ALL' || notif.targetRole === req.user!.role;
+    if (!isOwner) {
+      return res.status(403).json({ error: 'Forbidden: cannot modify notifications belonging to another user or role.' });
+    }
     db.prepare('UPDATE notifications SET read = 1 WHERE id = ?').run(req.params.id);
     res.json({ read: true });
   });
@@ -1547,7 +1753,11 @@ export function createApp() {
       'DataSource',
       'IsDemoData',
     ];
-    const escapeCsv = (val: unknown) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+    const escapeCsv = (val: unknown) => {
+      const raw = String(val ?? '');
+      const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
     const lines = [
       headers.join(','),
       ...points.map((p) =>
@@ -1603,8 +1813,21 @@ export function createApp() {
       pressureBar?: number;
       tdsPpm?: number;
     };
-    if (!waterPointId || typeof flowLpm !== 'number' || typeof pressureBar !== 'number') {
-      return res.status(400).json({ error: 'waterPointId, flowLpm, and pressureBar are required.' });
+    if (
+      !waterPointId ||
+      typeof flowLpm !== 'number' ||
+      typeof pressureBar !== 'number' ||
+      !Number.isFinite(flowLpm) ||
+      !Number.isFinite(pressureBar) ||
+      flowLpm < 0 ||
+      pressureBar < 0 ||
+      (tdsPpm !== undefined && (typeof tdsPpm !== 'number' || !Number.isFinite(tdsPpm) || tdsPpm < 0))
+    ) {
+      return res.status(400).json({ error: 'Valid waterPointId and non-negative flowLpm, pressureBar, tdsPpm values are required.' });
+    }
+    const wpExists = db.prepare('SELECT id FROM water_points WHERE id = ?').get(waterPointId);
+    if (!wpExists) {
+      return res.status(404).json({ error: 'Water point not found' });
     }
     const id = `tel-${crypto.randomUUID().slice(0, 8)}`;
     const nowIso = new Date().toISOString();
@@ -1638,6 +1861,8 @@ export function createApp() {
     if (!role || !validRoles.includes(role)) {
       return res.status(400).json({ error: 'Valid role required.' });
     }
+    const targetUser = db.prepare('SELECT id FROM users WHERE id = ?').get(req.params.id);
+    if (!targetUser) return res.status(404).json({ error: 'User not found.' });
     db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, req.params.id);
     recordAudit(req.user!, 'USER_ROLE_CHANGED', 'USER', req.params.id, reason || `Role set to ${role}`, { role }, req.requestId!);
     const row = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id) as Record<string, unknown>;
@@ -1659,6 +1884,7 @@ async function startServer() {
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false },
       appType: 'spa',

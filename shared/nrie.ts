@@ -4,6 +4,7 @@ import type {
   IncidentRecord,
   IncidentSeverity,
   IncidentStage,
+  ProximityAlertMatch,
   ReliabilityAssessment,
   ReportCategory,
   ReportRecord,
@@ -13,6 +14,10 @@ import type {
   WaterPoint,
   WaterPointStatus,
 } from './types';
+
+export const DEFAULT_PROXIMITY_RADIUS_METERS = 500;
+export const PROXIMITY_HYSTERESIS_METERS = 50;
+export const DEFAULT_PROXIMITY_COOLDOWN_MS = 30 * 60 * 1000;
 
 export const NRIE_SCORE_WEIGHTS = {
   recentOperationalObservations: 0.30,
@@ -586,4 +591,147 @@ export function deriveEffectiveStatus(
     return 'DEGRADED';
   }
   return wp.adminVerifiedStatus !== 'UNKNOWN' ? wp.adminVerifiedStatus : wp.reportedStatus;
+}
+
+/**
+ * High-Urgency Failure classification:
+ * Unresolved incidents with HIGH or CRITICAL severity.
+ */
+export function isHighUrgencyIncident(
+  incident: Pick<IncidentRecord, 'stage' | 'severity'>
+): boolean {
+  return (
+    incident.stage !== 'RESOLVED' &&
+    (incident.severity === 'HIGH' || incident.severity === 'CRITICAL')
+  );
+}
+
+export interface ProximityEvaluationInput {
+  latitude: number;
+  longitude: number;
+  incidents: IncidentRecord[];
+  waterPoints: WaterPoint[];
+  insideIncidentIds?: string[];
+  lastAlertedAtByIncident?: Record<string, number>;
+  radiusMeters?: number;
+  hysteresisMeters?: number;
+  cooldownMs?: number;
+  nowMs?: number;
+}
+
+export interface ProximityEvaluationResult {
+  triggeredAlerts: ProximityAlertMatch[];
+  activeInsideAlerts: ProximityAlertMatch[];
+  nextInsideIncidentIds: string[];
+  updatedAlertTimestamps: Record<string, number>;
+  nearestHighUrgencyDistanceMeters: number | null;
+}
+
+/**
+ * Evaluates whether a user or field worker has entered a 500m radius of any
+ * open High-Urgency water infrastructure failure, applying geofence hysteresis
+ * and cooldown suppression so notifications trigger cleanly on entry.
+ */
+export function evaluateProximityAlerts(
+  input: ProximityEvaluationInput
+): ProximityEvaluationResult {
+  const radiusMeters = input.radiusMeters ?? DEFAULT_PROXIMITY_RADIUS_METERS;
+  const hysteresisMeters = input.hysteresisMeters ?? PROXIMITY_HYSTERESIS_METERS;
+  const cooldownMs = input.cooldownMs ?? DEFAULT_PROXIMITY_COOLDOWN_MS;
+  const nowMs = input.nowMs ?? Date.now();
+
+  const previouslyInside = new Set(input.insideIncidentIds ?? []);
+  const updatedAlertTimestamps: Record<string, number> = {
+    ...(input.lastAlertedAtByIncident ?? {}),
+  };
+
+  const wpById = new Map<string, WaterPoint>();
+  for (const wp of input.waterPoints) {
+    wpById.set(wp.id, wp);
+  }
+
+  const triggeredAlerts: ProximityAlertMatch[] = [];
+  const activeInsideAlerts: ProximityAlertMatch[] = [];
+  const nextInsideSet = new Set<string>();
+  let nearestHighUrgencyDistanceMeters: number | null = null;
+
+  for (const inc of input.incidents) {
+    if (!isHighUrgencyIncident(inc)) continue;
+    const wp = wpById.get(inc.waterPointId);
+    if (!wp) continue;
+
+    const distanceMeters = haversineMeters(
+      input.latitude,
+      input.longitude,
+      wp.latitude,
+      wp.longitude
+    );
+
+    if (
+      nearestHighUrgencyDistanceMeters === null ||
+      distanceMeters < nearestHighUrgencyDistanceMeters
+    ) {
+      nearestHighUrgencyDistanceMeters = distanceMeters;
+    }
+
+    const wasInside = previouslyInside.has(inc.id);
+    const exitThreshold = radiusMeters + hysteresisMeters;
+
+    if (wasInside) {
+      if (distanceMeters <= exitThreshold) {
+        nextInsideSet.add(inc.id);
+        activeInsideAlerts.push({
+          incidentId: inc.id,
+          waterPointId: wp.id,
+          waterPointName: wp.name,
+          ward: wp.ward,
+          severity: inc.severity,
+          stage: inc.stage,
+          category: inc.category,
+          title: inc.title,
+          distanceMeters,
+          latitude: wp.latitude,
+          longitude: wp.longitude,
+          alternatives: findVerifiedAlternatives(wp, input.waterPoints, 2, nowMs),
+        });
+      }
+      continue;
+    }
+
+    if (distanceMeters <= radiusMeters) {
+      nextInsideSet.add(inc.id);
+      const match: ProximityAlertMatch = {
+        incidentId: inc.id,
+        waterPointId: wp.id,
+        waterPointName: wp.name,
+        ward: wp.ward,
+        severity: inc.severity,
+        stage: inc.stage,
+        category: inc.category,
+        title: inc.title,
+        distanceMeters,
+        latitude: wp.latitude,
+        longitude: wp.longitude,
+        alternatives: findVerifiedAlternatives(wp, input.waterPoints, 2, nowMs),
+      };
+      activeInsideAlerts.push(match);
+
+      const lastAlertedMs = updatedAlertTimestamps[inc.id] ?? 0;
+      if (nowMs - lastAlertedMs >= cooldownMs) {
+        triggeredAlerts.push(match);
+        updatedAlertTimestamps[inc.id] = nowMs;
+      }
+    }
+  }
+
+  triggeredAlerts.sort((a, b) => a.distanceMeters - b.distanceMeters);
+  activeInsideAlerts.sort((a, b) => a.distanceMeters - b.distanceMeters);
+
+  return {
+    triggeredAlerts,
+    activeInsideAlerts,
+    nextInsideIncidentIds: Array.from(nextInsideSet),
+    updatedAlertTimestamps,
+    nearestHighUrgencyDistanceMeters,
+  };
 }

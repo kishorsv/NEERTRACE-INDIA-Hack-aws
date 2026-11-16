@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   BarChart3,
   Bell,
   Droplets,
@@ -8,13 +9,20 @@ import {
   Map as MapIcon,
   Menu,
   Moon,
+  Radio,
   ShieldCheck,
   Sun,
   User as UserIcon,
   Wrench,
   X,
 } from 'lucide-react';
-import type { IncidentRecord, NotificationRecord, UserRecord, WaterPoint } from '../shared/types';
+import type {
+  IncidentRecord,
+  NotificationRecord,
+  ProximityAlertMatch,
+  UserRecord,
+  WaterPoint,
+} from '../shared/types';
 import {
   apiFetch,
   clearAuthSession,
@@ -22,6 +30,14 @@ import {
   getStoredToken,
   getStoredUser,
 } from './utils/api';
+import {
+  getBrowserNotificationPermission,
+  loadProximityGuardState,
+  registerProximityServiceWorker,
+  runProximityCheckAtCoords,
+  saveProximityGuardState,
+  type ProximityGuardState,
+} from './utils/proximityMonitor';
 import { BrandMark } from './components/BrandMark';
 import { LandingPage } from './components/LandingPage';
 import { AuthModal } from './components/AuthModal';
@@ -53,7 +69,10 @@ export default function App() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [notifDrawerOpen, setNotifDrawerOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [selectedWaterPointId, setSelectedWaterPointId] = useState<string | null>(null);
+  const [selectedWaterPointId, setSelectedWaterPointId] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('focusWp');
+  });
   const [preselectedReportWpId, setPreselectedReportWpId] = useState<string | null>(null);
 
   const [waterPoints, setWaterPoints] = useState<WaterPoint[]>([]);
@@ -61,6 +80,21 @@ export default function App() {
   const [overview, setOverview] = useState<OverviewPayload | null>(null);
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
   const [apiHealthy, setApiHealthy] = useState(true);
+
+  // Background 500m proximity geofence monitor state
+  const [proximityState, setProximityState] = useState<ProximityGuardState>(() =>
+    loadProximityGuardState()
+  );
+  const proximityStateRef = useRef<ProximityGuardState>(proximityState);
+  proximityStateRef.current = proximityState;
+
+  const [activeInsideAlerts, setActiveInsideAlerts] = useState<ProximityAlertMatch[]>([]);
+  const [proximityBannerAlerts, setProximityBannerAlerts] = useState<ProximityAlertMatch[]>([]);
+  const [notificationPermission, setNotificationPermission] = useState<
+    NotificationPermission | 'unsupported'
+  >(() => getBrowserNotificationPermission());
+  const [proximityError, setProximityError] = useState<string | null>(null);
+  const [checkingProximity, setCheckingProximity] = useState(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -89,6 +123,201 @@ export default function App() {
   useEffect(() => {
     loadAllData();
   }, [loadAllData, currentUser]);
+
+  // Register Service Worker and listen for notification click focus events
+  useEffect(() => {
+    registerProximityServiceWorker();
+    const onSwMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'FOCUS_WATER_POINT' && event.data.waterPointId) {
+        setViewMode('workspace');
+        setSelectedWaterPointId(String(event.data.waterPointId));
+      }
+    };
+    const onCustomFocus = (event: Event) => {
+      const detail = (event as CustomEvent<{ waterPointId?: string }>).detail;
+      if (detail?.waterPointId) {
+        setViewMode('workspace');
+        setSelectedWaterPointId(detail.waterPointId);
+      }
+    };
+    navigator.serviceWorker?.addEventListener('message', onSwMessage);
+    window.addEventListener('neertrace:focus-water-point', onCustomFocus);
+    return () => {
+      navigator.serviceWorker?.removeEventListener('message', onSwMessage);
+      window.removeEventListener('neertrace:focus-water-point', onCustomFocus);
+    };
+  }, []);
+
+  const performProximityEvaluation = useCallback(
+    async (
+      latitude: number,
+      longitude: number,
+      source: 'GPS' | 'SIMULATED',
+      accuracy?: number
+    ) => {
+      setCheckingProximity(true);
+      setProximityError(null);
+      setNotificationPermission(getBrowserNotificationPermission());
+      try {
+        const result = await runProximityCheckAtCoords({
+          latitude,
+          longitude,
+          accuracy,
+          source,
+          currentState: proximityStateRef.current,
+          incidents,
+          waterPoints,
+          userRole: currentUser?.role,
+        });
+        proximityStateRef.current = result.nextState;
+        setProximityState(result.nextState);
+        setActiveInsideAlerts(result.response.activeInsideAlerts);
+        if (result.response.triggeredAlerts.length > 0) {
+          setProximityBannerAlerts((prev) => {
+            const existingIds = new Set(prev.map((a) => a.incidentId));
+            const additions = result.response.triggeredAlerts.filter(
+              (a) => !existingIds.has(a.incidentId)
+            );
+            return [...additions, ...prev];
+          });
+        }
+        if (result.response.persistedNotificationsCount > 0) {
+          loadAllData();
+        }
+      } catch (err) {
+        setProximityError(err instanceof Error ? err.message : 'Proximity evaluation failed');
+      } finally {
+        setCheckingProximity(false);
+      }
+    },
+    [incidents, waterPoints, currentUser?.role, loadAllData]
+  );
+
+  // Background geolocation watcher + 30s background heartbeat + visibility check
+  useEffect(() => {
+    if (!proximityState.enabled) return;
+
+    let watchId: number | null = null;
+    if ('geolocation' in navigator) {
+      watchId = navigator.geolocation.watchPosition(
+        (pos) => {
+          performProximityEvaluation(
+            pos.coords.latitude,
+            pos.coords.longitude,
+            'GPS',
+            pos.coords.accuracy
+          );
+        },
+        (err) => {
+          setProximityError(
+            err.code === 1
+              ? 'Location permission denied. You can still use Mysuru geofence test controls inside Notifications.'
+              : 'Device GPS unavailable right now. Background check remains armed for coordinate updates.'
+          );
+        },
+        { enableHighAccuracy: true, maximumAge: 15000, timeout: 10000 }
+      );
+    }
+
+    const triggerLastKnownOrCurrentCheck = () => {
+      const coords = proximityStateRef.current.lastCoordinates;
+      if (coords) {
+        performProximityEvaluation(coords.latitude, coords.longitude, coords.source, coords.accuracy);
+      } else if ('geolocation' in navigator) {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            performProximityEvaluation(
+              pos.coords.latitude,
+              pos.coords.longitude,
+              'GPS',
+              pos.coords.accuracy
+            );
+          },
+          () => {
+            // Silent on background poll if GPS unavailable
+          },
+          { enableHighAccuracy: false, maximumAge: 30000, timeout: 8000 }
+        );
+      }
+    };
+
+    const intervalId = window.setInterval(triggerLastKnownOrCurrentCheck, 30000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' || document.visibilityState === 'hidden') {
+        triggerLastKnownOrCurrentCheck();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      if (watchId !== null && 'geolocation' in navigator) {
+        navigator.geolocation.clearWatch(watchId);
+      }
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [proximityState.enabled, performProximityEvaluation]);
+
+  // Re-evaluate last known location automatically if a new High-Urgency failure arrives over WebSocket
+  useEffect(() => {
+    if (!proximityState.enabled) return;
+    const coords = proximityStateRef.current.lastCoordinates;
+    if (coords && incidents.length > 0 && waterPoints.length > 0) {
+      performProximityEvaluation(coords.latitude, coords.longitude, coords.source, coords.accuracy);
+    }
+  }, [incidents.length]);
+
+  const handleToggleProximityWatch = async () => {
+    const nextEnabled = !proximityStateRef.current.enabled;
+    setProximityError(null);
+
+    if (nextEnabled && typeof window !== 'undefined' && 'Notification' in window) {
+      if (Notification.permission === 'default') {
+        try {
+          const perm = await Notification.requestPermission();
+          setNotificationPermission(perm);
+        } catch {
+          setNotificationPermission(getBrowserNotificationPermission());
+        }
+      } else {
+        setNotificationPermission(getBrowserNotificationPermission());
+      }
+    }
+
+    const updated: ProximityGuardState = {
+      ...proximityStateRef.current,
+      enabled: nextEnabled,
+    };
+    proximityStateRef.current = updated;
+    saveProximityGuardState(updated);
+    setProximityState(updated);
+  };
+
+  // Demo & verification helpers for Mysuru 500m geofence entry & exit
+  const handleSimulateEntry500m = async () => {
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
+      try {
+        const perm = await Notification.requestPermission();
+        setNotificationPermission(perm);
+      } catch {
+        // Ignore
+      }
+    }
+    if (!proximityStateRef.current.enabled) {
+      const armed: ProximityGuardState = { ...proximityStateRef.current, enabled: true };
+      proximityStateRef.current = armed;
+      saveProximityGuardState(armed);
+      setProximityState(armed);
+    }
+    // Coordinates ~110m south-west of Suburb KSRTC Bus Stand Standpost (wp-mys-03 HIGH failure at 12.3132, 76.6579)
+    await performProximityEvaluation(12.3125, 76.6572, 'SIMULATED');
+  };
+
+  const handleSimulateExitGeofence = async () => {
+    // Coordinates at K.R. Circle (12.3078, 76.6528) — ~817m away (> 550m hysteresis exit threshold)
+    await performProximityEvaluation(12.3078, 76.6528, 'SIMULATED');
+    setProximityBannerAlerts([]);
+  };
 
   // Real-time WebSocket synchronization
   useEffect(() => {
@@ -251,6 +480,20 @@ export default function App() {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={handleToggleProximityWatch}
+              aria-label={proximityState.enabled ? 'Disable 500m background proximity alerts' : 'Enable 500m background proximity alerts'}
+              className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
+                proximityState.enabled
+                  ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Radio className="w-3.5 h-3.5" />
+              <span>{proximityState.enabled ? '500m Watch On' : '500m Watch'}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setDarkMode((d) => !d)}
               aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
               className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
@@ -260,7 +503,10 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setNotifDrawerOpen(true)}
+              onClick={() => {
+                setNotificationPermission(getBrowserNotificationPermission());
+                setNotifDrawerOpen(true);
+              }}
               aria-label={`Open notifications (${unreadCount} unread)`}
               className="relative p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
             >
@@ -305,6 +551,45 @@ export default function App() {
         </header>
 
         <main className="flex-1 p-4 lg:p-6 max-w-[1440px] w-full mx-auto">
+          {proximityBannerAlerts.length > 0 && (
+            <div
+              role="alert"
+              className="mb-5 p-4 rounded-xl border border-rose-300 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3 no-print"
+            >
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 mt-0.5 shrink-0" />
+                <div className="text-xs">
+                  <div className="font-semibold text-rose-900 dark:text-rose-200">
+                    High-Urgency Failure Entered (Within 500m): {proximityBannerAlerts[0].waterPointName}
+                  </div>
+                  <p className="text-rose-800 dark:text-rose-300 mt-0.5 tabular-nums">
+                    {proximityBannerAlerts[0].title} · {proximityBannerAlerts[0].distanceMeters}m away · Severity {proximityBannerAlerts[0].severity}.
+                    {proximityBannerAlerts[0].alternatives[0]
+                      ? ` Nearest operational alternative: ${proximityBannerAlerts[0].alternatives[0].waterPoint.name} (${proximityBannerAlerts[0].alternatives[0].distanceMeters}m).`
+                      : ''}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setSelectedWaterPointId(proximityBannerAlerts[0].waterPointId)}
+                  className="px-3 py-1.5 text-xs font-semibold text-white bg-rose-700 hover:bg-rose-800 rounded-lg"
+                >
+                  Inspect Site
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setProximityBannerAlerts([])}
+                  aria-label="Dismiss proximity alert banner"
+                  className="px-2.5 py-1.5 text-xs text-rose-800 dark:text-rose-300 border border-rose-300 dark:border-rose-800 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-900/40"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
           {activeTab === 'overview' && (
             <DashboardOverview
               overview={overview}
@@ -346,6 +631,11 @@ export default function App() {
             <FieldWorkerView
               waterPoints={waterPoints}
               currentUser={currentUser}
+              proximityEnabled={proximityState.enabled}
+              nearestHighUrgencyMeters={proximityState.nearestDistanceMeters}
+              activeInsideAlerts={activeInsideAlerts}
+              onToggleProximityWatch={handleToggleProximityWatch}
+              onOpenNotifications={() => setNotifDrawerOpen(true)}
               onRequireAuth={() => setAuthModalOpen(true)}
               onUpdated={loadAllData}
             />
@@ -380,6 +670,15 @@ export default function App() {
         open={notifDrawerOpen}
         notifications={notifications}
         currentUser={currentUser}
+        proximityState={proximityState}
+        activeInsideAlerts={activeInsideAlerts}
+        notificationPermission={notificationPermission}
+        proximityError={proximityError}
+        checkingProximity={checkingProximity}
+        onToggleProximityWatch={handleToggleProximityWatch}
+        onSimulateEntry500m={handleSimulateEntry500m}
+        onSimulateExitGeofence={handleSimulateExitGeofence}
+        onInspectWaterPoint={(wpId) => setSelectedWaterPointId(wpId)}
         onClose={() => setNotifDrawerOpen(false)}
         onMarkedRead={loadAllData}
       />

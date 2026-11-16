@@ -183,7 +183,14 @@ export interface NotificationRecord {
   id: string;
   userId: string | null;
   targetRole: UserRole | 'ALL';
-  type: 'INCIDENT_NEW' | 'VERIFICATION_REQUIRED' | 'JOB_ASSIGNED' | 'MAINTENANCE_UPDATE' | 'RESTORATION_CHECK' | 'SYSTEM_ALERT';
+  type:
+    | 'INCIDENT_NEW'
+    | 'VERIFICATION_REQUIRED'
+    | 'JOB_ASSIGNED'
+    | 'MAINTENANCE_UPDATE'
+    | 'RESTORATION_CHECK'
+    | 'HIGH_URGENCY_PROXIMITY'
+    | 'SYSTEM_ALERT';
   title: string;
   message: string;
   entityId: string | null;
@@ -235,4 +242,28 @@ export interface AlternativeWaterPoint {
   walkingMinutes: number;
   freshnessHours: number | null;
   cautionNote: string | null;
+}
+
+export interface ProximityAlertMatch {
+  incidentId: string;
+  waterPointId: string;
+  waterPointName: string;
+  ward: string;
+  severity: IncidentSeverity;
+  stage: IncidentStage;
+  category: ReportCategory;
+  title: string;
+  distanceMeters: number;
+  latitude: number;
+  longitude: number;
+  alternatives: AlternativeWaterPoint[];
+}
+
+export interface ProximityCheckResponse {
+  radiusMeters: number;
+  triggeredAlerts: ProximityAlertMatch[];
+  activeInsideAlerts: ProximityAlertMatch[];
+  nextInsideIncidentIds: string[];
+  nearestHighUrgencyDistanceMeters: number | null;
+  persistedNotificationsCount: number;
 }
