@@ -1,0 +1,6 @@
+{
+  "name": "NEERTRACE INDIA",
+  "description": "Every Drop. Every Location. Every Moment. AI-powered civic drinking-water infrastructure reliability, multi-signal failure verification, and restoration proof platform (Mysuru Pilot).",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

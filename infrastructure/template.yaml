@@ -1,0 +1,206 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  NEERTRACE INDIA - Serverless Civic Drinking-Water Reliability Platform (Mysuru Pilot).
+  AWS Free Tier-oriented architecture using Cognito, API Gateway HTTP API, Lambda,
+  DynamoDB (Pay-Per-Request), S3 Private Evidence Bucket, EventBridge, SQS DLQ, and CloudWatch.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, prod]
+  AlertEmail:
+    Type: String
+    Default: operations@neertrace.in
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Timeout: 10
+    MemorySize: 256
+    Tracing: Active
+    Environment:
+      Variables:
+        ENVIRONMENT: !Ref Environment
+        TABLE_NAME: !Ref NeertraceTable
+        EVIDENCE_BUCKET: !Ref EvidenceBucket
+        DLQ_URL: !Ref EventDlq
+
+Resources:
+  # 1. Amazon Cognito User Pool (RBAC via Cognito Groups)
+  NeertraceUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub neertrace-users-${Environment}
+      AutoVerifiedAttributes: [email]
+      UsernameAttributes: [email]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+
+  NeertraceUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub neertrace-web-${Environment}
+      UserPoolId: !Ref NeertraceUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+
+  # 2. Amazon DynamoDB Single-Table + Stream for Real-Time Updates
+  NeertraceTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub neertrace-core-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: GSI1PK
+          AttributeType: S
+        - AttributeName: GSI1SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # 3. Private S3 Bucket for Presigned Field & Citizen Evidence Photos
+  EvidenceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ArchiveOldEvidence
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: 90
+                StorageClass: STANDARD_IA
+
+  # 4. Dead-Letter Queue & Background Freshness Scheduler
+  EventDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub neertrace-dlq-${Environment}
+      MessageRetentionPeriod: 1209600
+
+  NeertraceApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: v1
+      CorsConfiguration:
+        AllowOrigins:
+          - https://neertrace.in
+          - http://localhost:3000
+        AllowHeaders: [Authorization, Content-Type, X-Idempotency-Key]
+        AllowMethods: [GET, POST, PATCH, DELETE, OPTIONS]
+      Auth:
+        Authorizers:
+          CognitoJwtAuthorizer:
+            IdentitySource: "$request.header.Authorization"
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${NeertraceUserPool}
+              audience:
+                - !Ref NeertraceUserPoolClient
+
+  ApiHandlerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: dist-lambda/api.handler
+      CodeUri: ../backend/
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref NeertraceTable
+        - S3CrudPolicy:
+            BucketName: !Ref EvidenceBucket
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt EventDlq.QueueName
+      Events:
+        GetWaterPoints:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref NeertraceApi
+            Path: /api/v1/water-points
+            Method: GET
+        SubmitReport:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref NeertraceApi
+            Path: /api/v1/reports
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuthorizer
+
+  FreshnessCheckFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: dist-lambda/freshness.handler
+      CodeUri: ../backend/
+      DeadLetterQueue:
+        Type: SQS
+        TargetArn: !GetAtt EventDlq.Arn
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref NeertraceTable
+      Events:
+        HourlyFreshnessSchedule:
+          Type: Schedule
+          Properties:
+            Schedule: rate(6 hours)
+            Description: Periodically attenuate stale verification confidence (>72h)
+
+  # 5. CloudWatch Error Alarm & AWS Budget Guardrail
+  LambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub neertrace-api-errors-${Environment}
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ApiHandlerFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+
+Outputs:
+  HttpApiUrl:
+    Value: !Sub https://${NeertraceApi}.execute-api.${AWS::Region}.amazonaws.com/v1
+  UserPoolId:
+    Value: !Ref NeertraceUserPool
+  DynamoTableName:
+    Value: !Ref NeertraceTable
+  EvidenceBucketName:
+    Value: !Ref EvidenceBucket
