@@ -27,10 +27,16 @@ export function MysuruMap({ waterPoints, onSelectWaterPoint }: MysuruMapProps) {
 
   const [statusFilter, setStatusFilter] = useState<'ALL' | WaterPointStatus>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
   const [mapReady, setMapReady] = useState(false);
 
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedQuery(searchQuery), 250);
+    return () => window.clearTimeout(t);
+  }, [searchQuery]);
+
   const filteredPoints = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = debouncedQuery.trim().toLowerCase();
     return waterPoints.filter((wp) => {
       if (statusFilter !== 'ALL' && wp.effectiveStatus !== statusFilter) return false;
       if (
@@ -43,7 +49,7 @@ export function MysuruMap({ waterPoints, onSelectWaterPoint }: MysuruMapProps) {
       }
       return true;
     });
-  }, [waterPoints, statusFilter, searchQuery]);
+  }, [waterPoints, statusFilter, debouncedQuery]);
 
   // Ward-level cluster summary
   const wardClusters = useMemo(() => {

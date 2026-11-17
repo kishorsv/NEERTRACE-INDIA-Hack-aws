@@ -31,8 +31,25 @@ export function AdminConsoleView({
   const [subTab, setSubTab] = useState<'incidents' | 'moderation' | 'users' | 'sources' | 'audit'>('incidents');
   const [users, setUsers] = useState<UserRecord[]>([]);
   const [reports, setReports] = useState<ReportRecord[]>([]);
+  const [reportsPage, setReportsPage] = useState(1);
+  const [reportsTotalPages, setReportsTotalPages] = useState(1);
+  const [reportsTotal, setReportsTotal] = useState(0);
   const [dataSources, setDataSources] = useState<DataSourceRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
+  const [auditPage, setAuditPage] = useState(1);
+  const [auditTotalPages, setAuditTotalPages] = useState(1);
+  const [auditTotal, setAuditTotal] = useState(0);
+  const [sysMetrics, setSysMetrics] = useState<{
+    metrics: {
+      requests: { total: number; activeConcurrent: number; status5xx: number; status4xx: number };
+      latencyMs: { p50: number; p95: number };
+      database: { avgLatencyMs: number; maxLatencyMs: number };
+    };
+    ai: { breaker: { state: string }; cacheEntries: number };
+    osmAdapter: { breaker: { state: string } };
+    realtime: { connectedClients: number; maxClients: number; messagesSent: number };
+    storageMode: string;
+  } | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -62,26 +79,46 @@ export function AdminConsoleView({
   const isAuthorized = currentUser?.role === 'OPS_MANAGER' || currentUser?.role === 'SUPER_ADMIN';
   const isSuperAdmin = currentUser?.role === 'SUPER_ADMIN';
 
-  const loadAdminData = () => {
+  const loadAdminData = (repPg = reportsPage, audPg = auditPage) => {
     if (!isAuthorized) return;
     Promise.all([
-      apiFetch<{ users: UserRecord[] }>('/api/v1/admin/users'),
-      apiFetch<{ reports: ReportRecord[] }>('/api/v1/reports'),
+      apiFetch<{ users: UserRecord[] }>('/api/v1/admin/users?limit=100'),
+      apiFetch<{ reports: ReportRecord[]; pagination?: { total: number; totalPages: number } }>(
+        `/api/v1/reports?page=${repPg}&limit=25`
+      ),
       apiFetch<{ dataSources: DataSourceRecord[] }>('/api/v1/system/data-sources'),
-      apiFetch<{ auditLogs: AuditLogRecord[] }>('/api/v1/admin/audit-logs'),
+      apiFetch<{ auditLogs: AuditLogRecord[]; pagination?: { total: number; totalPages: number } }>(
+        `/api/v1/admin/audit-logs?page=${audPg}&limit=25`
+      ),
+      apiFetch<{
+        metrics: {
+          requests: { total: number; activeConcurrent: number; status5xx: number; status4xx: number };
+          latencyMs: { p50: number; p95: number };
+          database: { avgLatencyMs: number; maxLatencyMs: number };
+        };
+        ai: { breaker: { state: string }; cacheEntries: number };
+        osmAdapter: { breaker: { state: string } };
+        realtime: { connectedClients: number; maxClients: number; messagesSent: number };
+        storageMode: string;
+      }>('/api/v1/system/metrics').catch(() => null),
     ])
-      .then(([u, r, d, a]) => {
+      .then(([u, r, d, a, m]) => {
         setUsers(u.users);
         setReports(r.reports);
+        setReportsTotal(r.pagination?.total ?? r.reports.length);
+        setReportsTotalPages(r.pagination?.totalPages ?? 1);
         setDataSources(d.dataSources);
         setAuditLogs(a.auditLogs);
+        setAuditTotal(a.pagination?.total ?? a.auditLogs.length);
+        setAuditTotalPages(a.pagination?.totalPages ?? 1);
+        if (m) setSysMetrics(m);
       })
       .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load governance data'));
   };
 
   useEffect(() => {
-    loadAdminData();
-  }, [currentUser]);
+    loadAdminData(reportsPage, auditPage);
+  }, [currentUser, reportsPage, auditPage]);
 
   if (!isAuthorized) {
     return (
@@ -239,6 +276,24 @@ export function AdminConsoleView({
       loadAdminData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Invalid JSON or import failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateBackup = async () => {
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await apiFetch<{ backupFile: string; sizeBytes: number; durationMs: number }>(
+        '/api/v1/admin/backup',
+        { method: 'POST' }
+      );
+      setMessage(`Database snapshot ${res.backupFile} created (${Math.round(res.sizeBytes / 1024)} KB in ${res.durationMs}ms).`);
+      loadAdminData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Database backup failed');
     } finally {
       setBusy(false);
     }
@@ -413,47 +468,70 @@ export function AdminConsoleView({
       )}
 
       {subTab === 'moderation' && (
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                <th className="py-3 px-4">Water Point</th>
-                <th className="py-3 px-4">Reporter</th>
-                <th className="py-3 px-4">Category & Signals</th>
-                <th className="py-3 px-4">Status</th>
-                <th className="py-3 px-4 text-right">Moderation</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {reports.map((r) => (
-                <tr key={r.id}>
-                  <td className="py-3 px-4 font-medium">{r.waterPointName || r.waterPointId}</td>
-                  <td className="py-3 px-4">{r.userName}</td>
-                  <td className="py-3 px-4">
-                    <div>{r.category} · Conf {Math.round(r.confidence * 100)}%</div>
-                    <div className="text-[11px] font-mono text-slate-400">{r.flags.join(', ') || 'CLEAN'}</div>
-                  </td>
-                  <td className="py-3 px-4 font-mono">{r.status}</td>
-                  <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
-                    <button
-                      type="button"
-                      onClick={() => handleModerateReport(r.id, 'ACCEPTED')}
-                      className="text-emerald-700 dark:text-emerald-400 hover:underline"
-                    >
-                      Accept
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleModerateReport(r.id, 'MODERATED')}
-                      className="text-rose-600 hover:underline"
-                    >
-                      Dismiss
-                    </button>
-                  </td>
+        <div className="space-y-3">
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                  <th className="py-3 px-4">Water Point</th>
+                  <th className="py-3 px-4">Reporter</th>
+                  <th className="py-3 px-4">Category & Signals</th>
+                  <th className="py-3 px-4">Status</th>
+                  <th className="py-3 px-4 text-right">Moderation</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {reports.map((r) => (
+                  <tr key={r.id}>
+                    <td className="py-3 px-4 font-medium">{r.waterPointName || r.waterPointId}</td>
+                    <td className="py-3 px-4">{r.userName}</td>
+                    <td className="py-3 px-4">
+                      <div>{r.category} · Conf {Math.round(r.confidence * 100)}%</div>
+                      <div className="text-[11px] font-mono text-slate-400">{r.flags.join(', ') || 'CLEAN'}</div>
+                    </td>
+                    <td className="py-3 px-4 font-mono">{r.status}</td>
+                    <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => handleModerateReport(r.id, 'ACCEPTED')}
+                        className="text-emerald-700 dark:text-emerald-400 hover:underline"
+                      >
+                        Accept
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleModerateReport(r.id, 'MODERATED')}
+                        className="text-rose-600 hover:underline"
+                      >
+                        Dismiss
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>Page {reportsPage} of {reportsTotalPages} ({reportsTotal} reports)</span>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={reportsPage <= 1}
+                onClick={() => setReportsPage((p) => p - 1)}
+                className="px-3 py-1 rounded border border-slate-300 dark:border-slate-700 disabled:opacity-40"
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                disabled={reportsPage >= reportsTotalPages}
+                onClick={() => setReportsPage((p) => p + 1)}
+                className="px-3 py-1 rounded border border-slate-300 dark:border-slate-700 disabled:opacity-40"
+              >
+                Next
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -499,85 +577,161 @@ export function AdminConsoleView({
       )}
 
       {subTab === 'sources' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <div className="lg:col-span-7 space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold">Registered Data Adapters ({dataSources.length})</h2>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={handleSyncOsm}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-sky-700 hover:bg-sky-800 rounded-lg disabled:opacity-50"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                <span>Sync OpenStreetMap Mysuru</span>
-              </button>
-            </div>
-            {dataSources.map((src) => (
-              <div key={src.id} className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-slate-900 dark:text-white">{src.name}</span>
-                  <span className="font-mono text-slate-500">{src.status} · {src.recordCount} records</span>
+        <div className="space-y-6">
+          {sysMetrics && (
+            <section className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                    Runtime Performance & Resilience Telemetry
+                  </h2>
+                  <p className="text-[11px] text-slate-500 font-mono">
+                    Mode: {sysMetrics.storageMode} · AI Circuit: {sysMetrics.ai.breaker.state} · OSM Circuit: {sysMetrics.osmAdapter.breaker.state}
+                  </p>
                 </div>
-                <p className="text-slate-600 dark:text-slate-400 mt-1">{src.reliabilityNote}</p>
-                {src.errorMessage && <p className="text-amber-600 mt-1">{src.errorMessage}</p>}
+                {isSuperAdmin && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleCreateBackup}
+                    className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg disabled:opacity-50"
+                  >
+                    Create Online SQLite Backup
+                  </button>
+                )}
               </div>
-            ))}
-          </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">API Latency (p50 / p95)</div>
+                  <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5">
+                    {sysMetrics.metrics.latencyMs.p50}ms / {sysMetrics.metrics.latencyMs.p95}ms
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">SQLite Query (Avg / Max)</div>
+                  <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5">
+                    {sysMetrics.metrics.database.avgLatencyMs}ms / {sysMetrics.metrics.database.maxLatencyMs}ms
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">WebSocket Clients</div>
+                  <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5">
+                    {sysMetrics.realtime.connectedClients} / {sysMetrics.realtime.maxClients}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">Requests / 5xx Errors</div>
+                  <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5">
+                    {sysMetrics.metrics.requests.total} / {sysMetrics.metrics.requests.status5xx}
+                  </div>
+                </div>
+              </div>
+            </section>
+          )}
 
-          <form onSubmit={handleManualImport} className="lg:col-span-5 p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-3 text-xs h-fit">
-            <div className="flex items-center gap-1.5 font-semibold text-sm">
-              <Upload className="w-4 h-4 text-sky-600" />
-              <span>Manual Verified Dataset Import</span>
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <div className="lg:col-span-7 space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-semibold">Registered Data Adapters ({dataSources.length})</h2>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleSyncOsm}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-sky-700 hover:bg-sky-800 rounded-lg disabled:opacity-50"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Sync OpenStreetMap Mysuru</span>
+                </button>
+              </div>
+              {dataSources.map((src) => (
+                <div key={src.id} className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-900 dark:text-white">{src.name}</span>
+                    <span className="font-mono text-slate-500">{src.status} · {src.recordCount} records</span>
+                  </div>
+                  <p className="text-slate-600 dark:text-slate-400 mt-1">{src.reliabilityNote}</p>
+                  {src.errorMessage && <p className="text-amber-600 mt-1">{src.errorMessage}</p>}
+                </div>
+              ))}
             </div>
-            <p className="text-slate-500">
-              Import verified municipal water-point JSON records when official municipal APIs are unavailable.
-            </p>
-            <textarea
-              rows={8}
-              value={importJson}
-              onChange={(e) => setImportJson(e.target.value)}
-              className="w-full px-3 py-2 font-mono text-[11px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-            />
-            <button
-              type="submit"
-              disabled={busy}
-              className="w-full py-2 font-semibold text-white bg-sky-700 hover:bg-sky-800 rounded-lg"
-            >
-              Import Verified Records ({waterPoints.length} total in registry)
-            </button>
-          </form>
+
+            <form onSubmit={handleManualImport} className="lg:col-span-5 p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-3 text-xs h-fit">
+              <div className="flex items-center gap-1.5 font-semibold text-sm">
+                <Upload className="w-4 h-4 text-sky-600" />
+                <span>Manual Verified Dataset Import</span>
+              </div>
+              <p className="text-slate-500">
+                Import verified municipal water-point JSON records when official municipal APIs are unavailable.
+              </p>
+              <textarea
+                rows={8}
+                value={importJson}
+                onChange={(e) => setImportJson(e.target.value)}
+                className="w-full px-3 py-2 font-mono text-[11px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+              />
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full py-2 font-semibold text-white bg-sky-700 hover:bg-sky-800 rounded-lg"
+              >
+                Import Verified Records ({waterPoints.length} total in registry)
+              </button>
+            </form>
+          </div>
         </div>
       )}
 
       {subTab === 'audit' && (
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                <th className="py-3 px-4">Timestamp</th>
-                <th className="py-3 px-4">Actor</th>
-                <th className="py-3 px-4">Action</th>
-                <th className="py-3 px-4">Target</th>
-                <th className="py-3 px-4">Reason / Notes</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {auditLogs.map((a) => (
-                <tr key={a.id}>
-                  <td className="py-2.5 px-4 font-mono text-[11px] whitespace-nowrap">
-                    {new Date(a.createdAt).toLocaleString()}
-                  </td>
-                  <td className="py-2.5 px-4">
-                    {a.actorName} <span className="text-slate-400 font-mono">({a.actorRole})</span>
-                  </td>
-                  <td className="py-2.5 px-4 font-mono">{a.action}</td>
-                  <td className="py-2.5 px-4 font-mono">{a.targetType}:{a.targetId}</td>
-                  <td className="py-2.5 px-4 text-slate-600 dark:text-slate-300">{a.reason || '—'}</td>
+        <div className="space-y-3">
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                  <th className="py-3 px-4">Timestamp</th>
+                  <th className="py-3 px-4">Actor</th>
+                  <th className="py-3 px-4">Action</th>
+                  <th className="py-3 px-4">Target</th>
+                  <th className="py-3 px-4">Reason / Notes</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {auditLogs.map((a) => (
+                  <tr key={a.id}>
+                    <td className="py-2.5 px-4 font-mono text-[11px] whitespace-nowrap">
+                      {new Date(a.createdAt).toLocaleString()}
+                    </td>
+                    <td className="py-2.5 px-4">
+                      {a.actorName} <span className="text-slate-400 font-mono">({a.actorRole})</span>
+                    </td>
+                    <td className="py-2.5 px-4 font-mono">{a.action}</td>
+                    <td className="py-2.5 px-4 font-mono">{a.targetType}:{a.targetId}</td>
+                    <td className="py-2.5 px-4 text-slate-600 dark:text-slate-300">{a.reason || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>Page {auditPage} of {auditTotalPages} ({auditTotal} audit entries)</span>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={auditPage <= 1}
+                onClick={() => setAuditPage((p) => p - 1)}
+                className="px-3 py-1 rounded border border-slate-300 dark:border-slate-700 disabled:opacity-40"
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                disabled={auditPage >= auditTotalPages}
+                onClick={() => setAuditPage((p) => p + 1)}
+                className="px-3 py-1 rounded border border-slate-300 dark:border-slate-700 disabled:opacity-40"
+              >
+                Next
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

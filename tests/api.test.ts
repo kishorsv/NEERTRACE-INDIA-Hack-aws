@@ -668,4 +668,184 @@ test('real-time WebSocket /ws streams system:connected and redacted live events 
   assert.equal(notifEvent.payload.message, undefined, 'Role-targeted notification WS event must redact message body');
 });
 
+test('high-scale optimizations: readiness probe, gzip compression, SQL pagination, metrics telemetry, rate-limit 429, and online SQLite backup', async () => {
+  // 1. Readiness probe returns ready=true and SQLite integrity=ok
+  const readyRes = await api('/api/v1/ready');
+  assert.equal(readyRes.status, 200);
+  assert.equal(readyRes.json.ready, true);
+  assert.equal(readyRes.json.integrity, 'ok');
+
+  // 2. Gzip compression on >=1KB API JSON response & SQL pushdown pagination/search
+  const rawGzipRes = await fetch(`${baseUrl}/api/v1/water-points?limit=25`, {
+    headers: { 'Accept-Encoding': 'gzip' },
+  });
+  assert.equal(rawGzipRes.status, 200);
+  assert.equal(rawGzipRes.headers.get('content-encoding'), 'gzip');
+  const wpPayload = (await rawGzipRes.json()) as {
+    waterPoints: Array<{ code: string; name: string }>;
+    pagination: { page: number; limit: number; total: number; totalPages: number };
+  };
+  assert.ok(wpPayload.waterPoints.length >= 6);
+  assert.ok(wpPayload.pagination.total >= wpPayload.waterPoints.length);
+
+  const searchRes = await api('/api/v1/water-points?q=Suburb&page=1&limit=5');
+  assert.equal(searchRes.status, 200);
+  const searched = searchRes.json.waterPoints as Array<{ name: string }>;
+  assert.ok(searched.some((w) => w.name.includes('Suburb')));
+
+  // 3. System telemetry endpoint enforces OPS_MANAGER/SUPER_ADMIN RBAC and returns live p50/p95 + circuits
+  const citLogin = await api('/api/v1/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'ananya.citizen@neertrace.in', password: 'Neertrace@2026' }),
+  });
+  const citToken = String(citLogin.json.token);
+
+  const opsLogin = await api('/api/v1/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'raghavendra.ops@neertrace.in', password: 'Neertrace@2026' }),
+  });
+  const opsToken = String(opsLogin.json.token);
+
+  const adminLogin = await api('/api/v1/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'kavitha.admin@neertrace.in', password: 'Neertrace@2026' }),
+  });
+  const adminToken = String(adminLogin.json.token);
+
+  const citMetrics = await api('/api/v1/system/metrics', {
+    headers: { Authorization: `Bearer ${citToken}` },
+  });
+  assert.equal(citMetrics.status, 403);
+
+  const opsMetrics = await api('/api/v1/system/metrics', {
+    headers: { Authorization: `Bearer ${opsToken}` },
+  });
+  assert.equal(opsMetrics.status, 200);
+  assert.equal(opsMetrics.json.storageMode, 'SQLITE_WAL_SINGLE_WRITER');
+  assert.ok((opsMetrics.json.metrics as { requests: { total: number } }).requests.total >= 1);
+  assert.ok((opsMetrics.json.ai as { breaker: { state: string } }).breaker.state);
+
+  // 4. Online SQLite backup: OPS_MANAGER denied (403), SUPER_ADMIN succeeds (201) and produces verifiable file
+  const opsBackup = await api('/api/v1/admin/backup', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${opsToken}` },
+  });
+  assert.equal(opsBackup.status, 403);
+
+  const adminBackup = await api('/api/v1/admin/backup', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(adminBackup.status, 201);
+  const backupFile = String(adminBackup.json.backupFile || '');
+  assert.ok(backupFile.endsWith('.db'));
+  assert.ok(Number(adminBackup.json.sizeBytes) > 4096);
+  const fullBackupPath = path.resolve(process.cwd(), 'data', 'backups', backupFile);
+  assert.ok(fs.existsSync(fullBackupPath), 'Backup snapshot file must exist on disk');
+  fs.unlinkSync(fullBackupPath);
+
+  // 5. Rate limiter enforces 429 + Retry-After after 15 calls/min on forgot-password
+  let hit429 = false;
+  let retryAfterHeader: string | null = null;
+  for (let i = 0; i < 18; i++) {
+    const r = await api('/api/v1/auth/forgot-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: `ratelimit-${i}@mysuru.in` }),
+    });
+    if (r.status === 429) {
+      hit429 = true;
+      retryAfterHeader = r.headers.get('retry-after');
+      break;
+    }
+  }
+  assert.equal(hit429, true, 'Endpoint must enforce 429 when burst exceeds configured limit');
+  assert.ok(Number(retryAfterHeader) >= 1, '429 response must include Retry-After header');
+});
+
+test('concurrent multi-user POST /api/v1/reports transactions enforce atomic idempotency and exact corroboration counts', async () => {
+  const users: string[] = [];
+  for (let i = 1; i <= 3; i++) {
+    const reg = await api('/api/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: `Concurrent Citizen ${i}`,
+        email: `concurrent.cit.${i}.${Date.now()}@mysuru.in`,
+        password: 'Password123!',
+        ward: 'Ward 24 - Devaraja',
+      }),
+    });
+    assert.equal(reg.status, 201);
+    users.push(String(reg.json.token));
+  }
+
+  // A) 5 parallel duplicate requests with identical idempotencyKey -> strictly 1 created (201) + 4 deduplicated (200)
+  const sharedKey = `burst-idem-${Date.now()}`;
+  const burstDupResults = await Promise.all(
+    Array.from({ length: 5 }, () =>
+      api('/api/v1/reports', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${users[0]}`,
+        },
+        body: JSON.stringify({
+          waterPointId: 'wp-mys-02',
+          category: 'LOW_FLOW',
+          description: 'Parallel retry burst check at Palace North Gate.',
+          latitude: 12.3065,
+          longitude: 76.6556,
+          idempotencyKey: sharedKey,
+        }),
+      })
+    )
+  );
+  const createdCount = burstDupResults.filter((r) => r.status === 201).length;
+  const dedupCount = burstDupResults.filter((r) => r.status === 200 && r.json.deduplicatedByKey === true).length;
+  assert.equal(createdCount, 1, 'Exactly one transaction should insert for identical idempotencyKey');
+  assert.equal(dedupCount, 4, 'Remaining 4 concurrent calls should return deduplicatedByKey=true');
+
+  // B) Simultaneous independent citizen corroboration from users[1] and users[2] on the same water point
+  const corrResults = await Promise.all([
+    api('/api/v1/reports', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${users[1]}` },
+      body: JSON.stringify({
+        waterPointId: 'wp-mys-02',
+        category: 'LOW_FLOW',
+        description: 'Citizen 2 simultaneous pressure drop report.',
+        latitude: 12.30655,
+        longitude: 76.65562,
+      }),
+    }),
+    api('/api/v1/reports', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${users[2]}` },
+      body: JSON.stringify({
+        waterPointId: 'wp-mys-02',
+        category: 'LOW_FLOW',
+        description: 'Citizen 3 simultaneous pressure drop report.',
+        latitude: 12.30648,
+        longitude: 76.65558,
+      }),
+    }),
+  ]);
+  assert.ok(corrResults.every((r) => r.status === 201));
+
+  const detail = await api('/api/v1/water-points/wp-mys-02');
+  assert.equal(detail.status, 200);
+  const openInc = (detail.json.incidents as Array<{ stage: string; reportCount: number; uniqueReporterCount: number }>).find(
+    (inc) => inc.stage !== 'RESOLVED'
+  );
+  assert.ok(openInc, 'Open incident should exist on wp-mys-02');
+  assert.equal(openInc.stage, 'CORROBORATED');
+  assert.equal(openInc.uniqueReporterCount, 3);
+  assert.equal(openInc.reportCount, 3);
+});
+
+
 

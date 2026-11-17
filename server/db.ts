@@ -24,7 +24,69 @@ if (!fs.existsSync(DATA_DIR)) {
 const DB_PATH = process.env.NEERTRACE_DB_PATH || path.join(DATA_DIR, 'neertrace.db');
 export const db = new Database(DB_PATH);
 db.pragma('journal_mode = WAL');
+db.pragma('synchronous = NORMAL');
+db.pragma('busy_timeout = 5000');
+db.pragma('temp_store = MEMORY');
+db.pragma('cache_size = -16000');
 db.pragma('foreign_keys = ON');
+
+let dbLatencyRecorder: ((durationMs: number) => void) | null = null;
+
+export function setDbLatencyRecorder(recorder: ((durationMs: number) => void) | null): void {
+  dbLatencyRecorder = recorder;
+}
+
+export function measureDb<T>(fn: () => T): T {
+  const start = performance.now();
+  try {
+    return fn();
+  } finally {
+    if (dbLatencyRecorder) {
+      dbLatencyRecorder(performance.now() - start);
+    }
+  }
+}
+
+export function getDatabasePath(): string {
+  return DB_PATH;
+}
+
+export function runWalCheckpoint(): { busy: number; log: number; checkpointed: number } {
+  const res = db.pragma('wal_checkpoint(TRUNCATE)') as Array<{
+    busy: number;
+    log: number;
+    checkpointed: number;
+  }>;
+  return res[0] || { busy: 0, log: 0, checkpointed: 0 };
+}
+
+export function quickIntegrityCheck(): string {
+  const res = db.pragma('quick_check') as Array<{ quick_check: string }>;
+  return res[0]?.quick_check || 'unknown';
+}
+
+export async function createDatabaseBackup(targetPath?: string): Promise<{
+  backupPath: string;
+  sizeBytes: number;
+  durationMs: number;
+}> {
+  const backupDir = path.join(path.dirname(DB_PATH), 'backups');
+  if (!fs.existsSync(backupDir)) {
+    fs.mkdirSync(backupDir, { recursive: true });
+  }
+  const resolvedPath =
+    targetPath ||
+    path.join(backupDir, `neertrace-backup-${new Date().toISOString().replace(/[:.]/g, '-')}.db`);
+  const start = performance.now();
+  await db.backup(resolvedPath);
+  const durationMs = Number((performance.now() - start).toFixed(2));
+  const stats = fs.statSync(resolvedPath);
+  return {
+    backupPath: resolvedPath,
+    sizeBytes: stats.size,
+    durationMs,
+  };
+}
 
 export function initDatabase(): void {
   db.exec(`
@@ -198,9 +260,19 @@ export function initDatabase(): void {
     );
 
     CREATE INDEX IF NOT EXISTS idx_reports_wp ON reports(waterPointId, createdAt DESC);
+    CREATE INDEX IF NOT EXISTS idx_reports_user ON reports(userId, createdAt DESC);
+    CREATE INDEX IF NOT EXISTS idx_reports_incident ON reports(incidentId, status);
     CREATE INDEX IF NOT EXISTS idx_incidents_wp ON incidents(waterPointId, stage);
+    CREATE INDEX IF NOT EXISTS idx_incidents_stage ON incidents(stage, updatedAt DESC);
     CREATE INDEX IF NOT EXISTS idx_verif_wp ON verification_records(waterPointId, createdAt DESC);
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(createdAt DESC);
+    CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(userId, read, createdAt DESC);
+    CREATE INDEX IF NOT EXISTS idx_notifications_role ON notifications(targetRole, createdAt DESC);
+    CREATE INDEX IF NOT EXISTS idx_maint_assigned ON maintenance_jobs(assignedToId, createdAt DESC);
+    CREATE INDEX IF NOT EXISTS idx_maint_incident ON maintenance_jobs(incidentId);
+    CREATE INDEX IF NOT EXISTS idx_tel_wp ON device_telemetry(waterPointId, recordedAt DESC);
+    CREATE INDEX IF NOT EXISTS idx_wp_status_score ON water_points(effectiveStatus, reliabilityScore DESC);
+    CREATE INDEX IF NOT EXISTS idx_wp_ward ON water_points(ward);
   `);
 
   seedPilotDataIfEmpty();
@@ -1078,4 +1150,47 @@ export function recalculateAndPersistWaterPoint(waterPointId: string): WaterPoin
 
   const updated = db.prepare('SELECT * FROM water_points WHERE id = ?').get(waterPointId) as Record<string, unknown>;
   return rowToWaterPoint(updated);
+}
+
+export function queryNearbyOperationalCandidates(
+  centerLat: number,
+  centerLon: number,
+  excludeId: string,
+  deltaDegrees = 0.08
+): WaterPoint[] {
+  const rows = measureDb(
+    () =>
+      db
+        .prepare(
+          `SELECT * FROM water_points
+           WHERE id != ?
+             AND effectiveStatus IN ('OPERATIONAL', 'DEGRADED')
+             AND verificationStatus != 'OSM_DISCOVERY'
+             AND latitude BETWEEN ? AND ?
+             AND longitude BETWEEN ? AND ?`
+        )
+        .all(
+          excludeId,
+          centerLat - deltaDegrees,
+          centerLat + deltaDegrees,
+          centerLon - deltaDegrees,
+          centerLon + deltaDegrees
+        ) as Record<string, unknown>[]
+  );
+  if (rows.length >= 4) {
+    return rows.map(rowToWaterPoint);
+  }
+  const fallbackRows = measureDb(
+    () =>
+      db
+        .prepare(
+          `SELECT * FROM water_points
+           WHERE id != ?
+             AND effectiveStatus IN ('OPERATIONAL', 'DEGRADED')
+             AND verificationStatus != 'OSM_DISCOVERY'
+           LIMIT 50`
+        )
+        .all(excludeId) as Record<string, unknown>[]
+  );
+  return fallbackRows.map(rowToWaterPoint);
 }

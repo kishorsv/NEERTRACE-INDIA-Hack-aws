@@ -51,6 +51,7 @@ export function WaterPointDetailDrawer({
   const [aiResult, setAiResult] = useState<AiAnalysisResult | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
     if (!waterPointId) {
@@ -58,15 +59,25 @@ export function WaterPointDetailDrawer({
       setAiResult(null);
       return;
     }
+    let cancelled = false;
     setLoading(true);
     setError(null);
     setAiResult(null);
     setAiError(null);
     apiFetch<WaterPointDetailResponse>(`/api/v1/water-points/${waterPointId}`)
-      .then((res) => setData(res))
-      .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load water point'))
-      .finally(() => setLoading(false));
-  }, [waterPointId]);
+      .then((res) => {
+        if (!cancelled) setData(res);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : 'Failed to load water point');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [waterPointId, reloadTick]);
 
   if (!waterPointId) return null;
 
@@ -124,8 +135,40 @@ export function WaterPointDetailDrawer({
           </button>
         </div>
 
-        {loading && <p className="py-8 text-sm text-slate-500">Loading reliability intelligence...</p>}
-        {error && <p className="py-8 text-sm text-rose-600">{error}</p>}
+        {loading && (
+          <div className="mt-5 space-y-5 animate-pulse" aria-busy="true" aria-label="Loading reliability intelligence">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pb-5 border-b border-slate-200 dark:border-slate-800">
+              {[0, 1, 2, 3].map((idx) => (
+                <div key={idx} className="space-y-2">
+                  <div className="h-3 w-20 bg-slate-200 dark:bg-slate-800 rounded" />
+                  <div className="h-4 w-24 bg-slate-200 dark:bg-slate-800 rounded" />
+                </div>
+              ))}
+            </div>
+            <div className="space-y-3">
+              <div className="h-5 w-48 bg-slate-200 dark:bg-slate-800 rounded" />
+              {[0, 1, 2, 3].map((idx) => (
+                <div key={idx} className="space-y-1.5">
+                  <div className="h-3 w-full bg-slate-200 dark:bg-slate-800 rounded" />
+                  <div className="h-1.5 w-full bg-slate-100 dark:bg-slate-800 rounded-full" />
+                </div>
+              ))}
+            </div>
+            <div className="h-24 w-full bg-slate-100 dark:bg-slate-800/70 rounded-xl" />
+          </div>
+        )}
+        {error && !loading && (
+          <div className="mt-5 p-4 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/30 flex items-center justify-between gap-3 text-xs text-rose-700 dark:text-rose-300">
+            <span>{error}</span>
+            <button
+              type="button"
+              onClick={() => setReloadTick((n) => n + 1)}
+              className="px-3 py-1.5 rounded-lg bg-rose-700 text-white font-semibold hover:bg-rose-800 shrink-0"
+            >
+              Retry
+            </button>
+          </div>
+        )}
 
         {data && (
           <div className="mt-5 space-y-6">
@@ -241,6 +284,13 @@ export function WaterPointDetailDrawer({
             </div>
 
             {aiError && <p className="text-xs text-rose-600">{aiError}</p>}
+            {aiLoading && !aiResult && (
+              <div className="p-4 rounded-xl border border-sky-200 dark:border-sky-900 bg-sky-50/40 dark:bg-sky-950/20 space-y-2 animate-pulse">
+                <div className="h-4 w-44 bg-sky-200/80 dark:bg-sky-900 rounded" />
+                <div className="h-3 w-full bg-sky-100 dark:bg-sky-900/60 rounded" />
+                <div className="h-3 w-5/6 bg-sky-100 dark:bg-sky-900/60 rounded" />
+              </div>
+            )}
             {aiResult && (
               <section className="p-4 rounded-xl border border-sky-200 dark:border-sky-900 bg-sky-50/60 dark:bg-sky-950/30 space-y-2 text-xs">
                 <div className="flex items-center justify-between">

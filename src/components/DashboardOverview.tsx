@@ -184,7 +184,7 @@ export function DashboardOverview({
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Active Incidents Table */}
-        <section className="lg:col-span-7 p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+        <section className="min-w-0 lg:col-span-7 p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
           <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
             <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
               Active Incident Pipeline
@@ -205,11 +205,11 @@ export function DashboardOverview({
             ) : (
               incidents.slice(0, 6).map((inc) => (
                 <div key={inc.id} className="py-3 flex items-start justify-between gap-3">
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <button
                       type="button"
                       onClick={() => onSelectWaterPoint(inc.waterPointId)}
-                      className="text-left text-xs font-semibold text-slate-900 dark:text-slate-100 hover:text-sky-700 dark:hover:text-sky-400 truncate block"
+                      className="w-full text-left text-xs font-semibold text-slate-900 dark:text-slate-100 hover:text-sky-700 dark:hover:text-sky-400 truncate block"
                     >
                       {inc.title}
                     </button>
@@ -245,7 +245,7 @@ export function DashboardOverview({
         </section>
 
         {/* Recently Verified & Audit Stream */}
-        <section className="lg:col-span-5 space-y-6">
+        <section className="min-w-0 lg:col-span-5 space-y-6">
           <div className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
             <h2 className="text-sm font-semibold text-slate-900 dark:text-white pb-3 border-b border-slate-200 dark:border-slate-800">
               Recently Verified Locations
@@ -253,11 +253,11 @@ export function DashboardOverview({
             <div className="mt-3 divide-y divide-slate-100 dark:divide-slate-800">
               {overview.recentlyVerified.map((wp) => (
                 <div key={wp.id} className="py-2.5 flex items-center justify-between gap-2">
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <button
                       type="button"
                       onClick={() => onSelectWaterPoint(wp.id)}
-                      className="text-xs font-medium text-slate-900 dark:text-slate-100 hover:text-sky-700 dark:hover:text-sky-400 truncate block text-left"
+                      className="w-full text-xs font-medium text-slate-900 dark:text-slate-100 hover:text-sky-700 dark:hover:text-sky-400 truncate block text-left"
                     >
                       {wp.name}
                     </button>

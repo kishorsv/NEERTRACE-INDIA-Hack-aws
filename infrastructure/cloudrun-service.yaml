@@ -1,0 +1,68 @@
+# Google Cloud Run Service Manifest — NEERTRACE INDIA
+# Region: us-west1 (matches existing deployment https://neertrace-india-181315851322.us-west1.run.app/)
+#
+# CRITICAL ARCHITECTURE GUARDRAIL:
+# Because the active persistence engine is embedded SQLite (WAL mode) with an in-memory WebSocket hub,
+# autoscaling.knative.dev/maxScale MUST remain 1 unless migrated to Cloud SQL (PostgreSQL) + Memorystore (Redis).
+# Setting maxScale > 1 with local SQLite causes split-brain writes and diverged state across instances.
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: neertrace-india
+  labels:
+    app: neertrace-india
+    env: production
+  annotations:
+    run.googleapis.com/ingress: all
+spec:
+  template:
+    metadata:
+      annotations:
+        # Scale-to-zero saves cost during idle hours; change minScale to "1" to eliminate cold starts (~0.8-1.5s).
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "1"
+        run.googleapis.com/startup-cpu-boost: "true"
+        run.googleapis.com/cpu-throttling: "false"
+        run.googleapis.com/execution-environment: gen2
+    spec:
+      containerConcurrency: 40
+      timeoutSeconds: 30
+      containers:
+        - image: us-west1-docker.pkg.dev/PROJECT_ID/neertrace/neertrace-india:latest
+          ports:
+            - name: http1
+              containerPort: 8080
+          resources:
+            limits:
+              cpu: "2"
+              memory: 1Gi
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: NEERTRACE_DB_PATH
+              value: /app/data/neertrace.db
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: neertrace-jwt-secret
+                  key: latest
+            - name: GEMINI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: neertrace-gemini-api-key
+                  key: latest
+          startupProbe:
+            httpGet:
+              path: /api/v1/ready
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 8080
+            periodSeconds: 20
+            timeoutSeconds: 4
+            failureThreshold: 3

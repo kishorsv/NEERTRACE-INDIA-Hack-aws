@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Plus, Search, Trash2, X } from 'lucide-react';
 import type { UserRecord, WaterPoint, WaterPointCategory, WaterPointStatus } from '../../shared/types';
 import { apiFetch } from '../utils/api';
@@ -18,9 +18,14 @@ export function WaterPointsView({
   onRefresh,
 }: WaterPointsViewProps) {
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | WaterPointStatus>('ALL');
   const [page, setPage] = useState(1);
   const pageSize = 8;
+
+  const [serverPageItems, setServerPageItems] = useState<WaterPoint[] | null>(null);
+  const [serverTotal, setServerTotal] = useState<number | null>(null);
+  const [serverTotalPages, setServerTotalPages] = useState<number | null>(null);
 
   const [showCreate, setShowCreate] = useState(false);
   const [name, setName] = useState('');
@@ -36,8 +41,63 @@ export function WaterPointsView({
   const canManage = currentUser?.role === 'OPS_MANAGER' || currentUser?.role === 'SUPER_ADMIN';
   const canDelete = currentUser?.role === 'SUPER_ADMIN';
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  useEffect(() => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setServerPageItems(null);
+      setServerTotal(null);
+      setServerTotalPages(null);
+      return;
+    }
+
+    let cancelled = false;
+    const params = new URLSearchParams({
+      page: String(page),
+      limit: String(pageSize),
+      status: statusFilter,
+    });
+    if (debouncedSearch.trim()) {
+      params.set('q', debouncedSearch.trim());
+    }
+
+    apiFetch<{
+      waterPoints: WaterPoint[];
+      pagination?: { total: number; totalPages: number };
+      offlineCache?: boolean;
+    }>(`/api/v1/water-points?${params.toString()}`)
+      .then((res) => {
+        if (cancelled) return;
+        if (res.offlineCache || !res.pagination) {
+          setServerPageItems(null);
+          setServerTotal(null);
+          setServerTotalPages(null);
+        } else {
+          setServerPageItems(res.waterPoints);
+          setServerTotal(res.pagination.total);
+          setServerTotalPages(res.pagination.totalPages);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setServerPageItems(null);
+          setServerTotal(null);
+          setServerTotalPages(null);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [debouncedSearch, statusFilter, page, waterPoints]);
+
+  const localFiltered = useMemo(() => {
+    const q = debouncedSearch.trim().toLowerCase();
     return waterPoints.filter((wp) => {
       if (statusFilter !== 'ALL' && wp.effectiveStatus !== statusFilter) return false;
       if (
@@ -50,10 +110,11 @@ export function WaterPointsView({
       }
       return true;
     });
-  }, [waterPoints, search, statusFilter]);
+  }, [waterPoints, debouncedSearch, statusFilter]);
 
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
-  const paginated = filtered.slice((page - 1) * pageSize, page * pageSize);
+  const totalCount = serverTotal ?? localFiltered.length;
+  const totalPages = serverTotalPages ?? Math.max(1, Math.ceil(localFiltered.length / pageSize));
+  const paginated = serverPageItems ?? localFiltered.slice((page - 1) * pageSize, page * pageSize);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -226,7 +287,7 @@ export function WaterPointsView({
       {/* Pagination */}
       <div className="flex items-center justify-between text-xs text-slate-500">
         <span>
-          Page {page} of {totalPages} ({filtered.length} total)
+          Page {page} of {totalPages} ({totalCount} total)
         </span>
         <div className="flex gap-2">
           <button

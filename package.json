@@ -6,11 +6,13 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
+    "build:server": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/server.js",
     "start": "tsx server.ts",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "rm -rf dist dist-server server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test shared/nrie.test.ts tests/api.test.ts"
+    "test": "tsx --test shared/nrie.test.ts server/resilience.test.ts tests/api.test.ts",
+    "test:load": "tsx tests/load/load-test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

@@ -4,6 +4,7 @@ import http from 'http';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import zlib from 'zlib';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import {
@@ -19,8 +20,13 @@ import {
 } from './shared/nrie';
 import type { IncidentRecord, IncidentStage, ReportCategory, UserRole, WaterPointStatus } from './shared/types';
 import {
+  createDatabaseBackup,
   db,
+  getDatabasePath,
   initDatabase,
+  measureDb,
+  queryNearbyOperationalCandidates,
+  quickIntegrityCheck,
   recalculateAndPersistWaterPoint,
   rowToAuditLog,
   rowToDataSource,
@@ -32,10 +38,24 @@ import {
   rowToUser,
   rowToVerification,
   rowToWaterPoint,
+  runWalCheckpoint,
+  setDbLatencyRecorder,
 } from './server/db';
-import { importVerifiedDataset, syncMysuruOsmWaterPoints, type ManualImportItem } from './server/adapters';
-import { analyzeWaterPointIntelligence } from './server/ai';
-import { attachRealtimeWebSocket, broadcastRealtimeEvent } from './server/realtime';
+import { getOsmAdapterStatus, importVerifiedDataset, syncMysuruOsmWaterPoints, type ManualImportItem } from './server/adapters';
+import { analyzeWaterPointIntelligence, getAiResilienceStatus, invalidateAiCache } from './server/ai';
+import { attachRealtimeWebSocket, broadcastRealtimeEvent, closeRealtimeWebSocket, getRealtimeStats } from './server/realtime';
+import { MetricsRegistry, TtlCache } from './server/resilience';
+
+export const apiMetrics = new MetricsRegistry(2000);
+setDbLatencyRecorder((ms) => apiMetrics.recordDbLatency(ms));
+
+const publicReadCache = new TtlCache<unknown>(300);
+let isShuttingDown = false;
+
+function invalidateReadCaches(waterPointId?: string): void {
+  publicReadCache.clear();
+  invalidateAiCache(waterPointId);
+}
 
 function resolveJwtSecret(): string {
   const configured = process.env.JWT_SECRET?.trim();
@@ -66,28 +86,35 @@ interface AuthedRequest extends Request {
   requestId?: string;
 }
 
-// Sliding-window rate limiter scoped per endpoint and client IP
+// Sliding-window rate limiter scoped per endpoint and authenticated user (or IP fallback)
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
-function rateLimit(maxPerMinute: number) {
+function rateLimit(maxPerMinute: number, windowMs = 60_000, scopeName?: string) {
   return (req: Request, res: Response, next: NextFunction) => {
-    const scope = `${req.method}:${req.route?.path || req.path}`;
-    const key = `${scope}:${req.ip || 'local'}`;
+    const authed = req as AuthedRequest;
+    const scope = scopeName || `${req.method}:${req.route?.path || req.path}`;
+    const subject = authed.user?.id ? `u:${authed.user.id}` : `ip:${req.ip || 'local'}`;
+    const key = `${scope}:${subject}`;
     const now = Date.now();
-    if (rateBuckets.size > 2000) {
+    if (rateBuckets.size > 4000) {
       for (const [k, v] of rateBuckets.entries()) {
         if (v.resetAt <= now) rateBuckets.delete(k);
       }
     }
     const bucket = rateBuckets.get(key);
     if (!bucket || bucket.resetAt <= now) {
-      rateBuckets.set(key, { count: 1, resetAt: now + 60_000 });
+      rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      res.setHeader('X-RateLimit-Limit', String(maxPerMinute));
+      res.setHeader('X-RateLimit-Remaining', String(Math.max(0, maxPerMinute - 1)));
       return next();
     }
     bucket.count++;
+    res.setHeader('X-RateLimit-Limit', String(maxPerMinute));
+    res.setHeader('X-RateLimit-Remaining', String(Math.max(0, maxPerMinute - bucket.count)));
     if (bucket.count > maxPerMinute) {
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil((bucket.resetAt - now) / 1000))));
       return res.status(429).json({
         error: 'Rate limit exceeded. Please wait before submitting additional requests.',
-        requestId: (req as AuthedRequest).requestId,
+        requestId: authed.requestId,
       });
     }
     return next();
@@ -288,6 +315,8 @@ function sanitizeReportForViewer(
 export function createApp() {
   initDatabase();
   const app = express();
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -298,32 +327,193 @@ export function createApp() {
 
   app.use(express.json({ limit: '3mb' }));
 
+  // Lightweight built-in gzip compression for API JSON/CSV payloads >= 1024 bytes
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (!req.path.startsWith('/api/')) return next();
+    const accept = String(req.headers['accept-encoding'] || '');
+    res.setHeader('Vary', 'Accept-Encoding');
+    if (!accept.includes('gzip')) return next();
+
+    const origJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      if (res.headersSent) return res;
+      const jsonStr = JSON.stringify(body);
+      if (Buffer.byteLength(jsonStr) < 1024) {
+        return origJson(body);
+      }
+      zlib.gzip(Buffer.from(jsonStr), (err, gz) => {
+        if (err || res.headersSent) {
+          if (!res.headersSent) origJson(body);
+          return;
+        }
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Content-Length', String(gz.length));
+        res.end(gz);
+      });
+      return res;
+    }) as Response['json'];
+
+    return next();
+  });
+
   app.use((req: AuthedRequest, res: Response, next: NextFunction) => {
     const requestId = `req-${crypto.randomUUID().slice(0, 12)}`;
     req.requestId = requestId;
     res.setHeader('X-Request-Id', requestId);
+
+    const start = performance.now();
+    apiMetrics.beginRequest();
+    let timedOut = false;
+
+    const timeoutHandle = setTimeout(() => {
+      if (!res.headersSent) {
+        timedOut = true;
+        apiMetrics.recordTimeout();
+        res.status(504).json({
+          error: 'Request exceeded server processing timeout (25s). Please retry.',
+          requestId,
+        });
+      }
+    }, 25_000);
+    timeoutHandle.unref?.();
+
+    res.on('finish', () => {
+      clearTimeout(timeoutHandle);
+      const durationMs = Number((performance.now() - start).toFixed(2));
+      apiMetrics.endRequest(res.statusCode, durationMs);
+      if (
+        (process.env.NODE_ENV === 'production' || process.env.NEERTRACE_ACCESS_LOG === '1') &&
+        req.path.startsWith('/api/')
+      ) {
+        console.log(
+          JSON.stringify({
+            timestamp: new Date().toISOString(),
+            level: res.statusCode >= 500 ? 'error' : timedOut ? 'warn' : 'info',
+            requestId,
+            method: req.method,
+            path: req.path,
+            status: res.statusCode,
+            durationMs,
+          })
+        );
+      }
+    });
+
     next();
   });
 
-  // --- SYSTEM & HEALTH ---
+  // --- SYSTEM, HEALTH, READINESS & TELEMETRY ---
   app.get('/api/v1/health', (req: AuthedRequest, res: Response) => {
-    const start = Date.now();
-    const wpCount = (db.prepare('SELECT COUNT(*) as c FROM water_points').get() as { c: number }).c;
-    const dbLatencyMs = Date.now() - start;
+    const start = performance.now();
+    const wpCount = measureDb(() => (db.prepare('SELECT COUNT(*) as c FROM water_points').get() as { c: number }).c);
+    const dbLatencyMs = Number((performance.now() - start).toFixed(2));
+    const mem = process.memoryUsage();
     res.json({
-      status: 'HEALTHY',
+      status: isShuttingDown ? 'DRAINING' : 'HEALTHY',
       service: 'neertrace-india-api',
       version: 'v1',
       database: { connected: true, waterPoints: wpCount, latencyMs: dbLatencyMs },
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
+      runtime: {
+        uptimeSeconds: Math.floor(process.uptime()),
+        rssMb: Number((mem.rss / 1048576).toFixed(1)),
+      },
       timestamp: new Date().toISOString(),
       requestId: req.requestId,
     });
   });
 
+  app.get('/api/v1/ready', (req: AuthedRequest, res: Response) => {
+    if (isShuttingDown) {
+      return res.status(503).json({
+        ready: false,
+        reason: 'Server is draining connections for shutdown',
+        requestId: req.requestId,
+      });
+    }
+    try {
+      const check = measureDb(() => quickIntegrityCheck());
+      const tableCount = (
+        db.prepare(`SELECT COUNT(*) as c FROM sqlite_master WHERE type = 'table' AND name IN ('water_points', 'users', 'incidents', 'reports')`).get() as {
+          c: number;
+        }
+      ).c;
+      if (check !== 'ok' || tableCount < 4) {
+        return res.status(503).json({
+          ready: false,
+          integrity: check,
+          tablesFound: tableCount,
+          requestId: req.requestId,
+        });
+      }
+      return res.json({
+        ready: true,
+        integrity: check,
+        tablesReady: tableCount,
+        realtime: getRealtimeStats(),
+        requestId: req.requestId,
+      });
+    } catch (err) {
+      return res.status(503).json({
+        ready: false,
+        error: err instanceof Error ? err.message : 'Database readiness check failed',
+        requestId: req.requestId,
+      });
+    }
+  });
+
+  app.get(
+    '/api/v1/system/metrics',
+    authenticateToken,
+    requireRole('OPS_MANAGER', 'SUPER_ADMIN'),
+    (req: AuthedRequest, res: Response) => {
+      res.json({
+        metrics: apiMetrics.snapshot(),
+        ai: getAiResilienceStatus(),
+        osmAdapter: getOsmAdapterStatus(),
+        realtime: getRealtimeStats(),
+        cache: {
+          readCacheEntries: publicReadCache.size(),
+        },
+        rateLimitBuckets: rateBuckets.size,
+        storageMode: 'SQLITE_WAL_SINGLE_WRITER',
+        requestId: req.requestId,
+      });
+    }
+  );
+
+  app.post(
+    '/api/v1/admin/backup',
+    authenticateToken,
+    requireRole('SUPER_ADMIN'),
+    async (req: AuthedRequest, res: Response) => {
+      const result = await createDatabaseBackup();
+      recordAudit(
+        req.user!,
+        'DATABASE_BACKUP_CREATED',
+        'SYSTEM',
+        getDatabasePath(),
+        `Created online SQLite snapshot (${result.sizeBytes} bytes in ${result.durationMs}ms)`,
+        { sizeBytes: result.sizeBytes, durationMs: result.durationMs },
+        req.requestId!
+      );
+      res.status(201).json({
+        sizeBytes: result.sizeBytes,
+        durationMs: result.durationMs,
+        backupFile: path.basename(result.backupPath),
+        timestamp: new Date().toISOString(),
+      });
+    }
+  );
+
   app.get('/api/v1/system/data-sources', (_req: Request, res: Response) => {
-    const rows = db.prepare('SELECT * FROM data_sources ORDER BY name ASC').all() as Record<string, unknown>[];
-    res.json({ dataSources: rows.map(rowToDataSource) });
+    const cached = publicReadCache.get('data-sources');
+    if (cached) return res.json(cached);
+    const rows = measureDb(() => db.prepare('SELECT * FROM data_sources ORDER BY name ASC').all() as Record<string, unknown>[]);
+    const payload = { dataSources: rows.map(rowToDataSource) };
+    publicReadCache.set('data-sources', payload, 15_000);
+    res.json(payload);
   });
 
   app.post(
@@ -333,6 +523,7 @@ export function createApp() {
     rateLimit(10),
     async (req: AuthedRequest, res: Response) => {
       const result = await syncMysuruOsmWaterPoints();
+      invalidateReadCaches();
       recordAudit(
         req.user!,
         'OSM_OVERPASS_SYNC',
@@ -357,6 +548,7 @@ export function createApp() {
         return res.status(400).json({ error: 'Provide a non-empty array of water-point items.' });
       }
       const result = importVerifiedDataset(items, sourceLabel || 'Manual Verified Municipal Import');
+      invalidateReadCaches();
       recordAudit(
         req.user!,
         'MANUAL_DATASET_IMPORT',
@@ -371,8 +563,8 @@ export function createApp() {
     }
   );
 
-  // --- AUTHENTICATION & PROFILE ---
-  app.post('/api/v1/auth/register', rateLimit(30), (req: AuthedRequest, res: Response) => {
+  // --- AUTHENTICATION & PROFILE (ASYNC BCRYPT NON-BLOCKING HASHING) ---
+  app.post('/api/v1/auth/register', rateLimit(30), async (req: AuthedRequest, res: Response) => {
     const { email, password, name, ward } = req.body as {
       email?: string;
       password?: string;
@@ -386,18 +578,22 @@ export function createApp() {
       });
     }
     const cleanEmail = email.trim().toLowerCase();
-    const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(cleanEmail);
+    const existing = measureDb(() => db.prepare('SELECT id FROM users WHERE email = ?').get(cleanEmail));
     if (existing) {
       return res.status(409).json({ error: 'An account with this email already exists.', requestId: req.requestId });
     }
     const id = `usr-${crypto.randomUUID().slice(0, 8)}`;
-    const hash = bcrypt.hashSync(password, 8);
+    const hash = await bcrypt.hash(password, 8);
     const nowIso = new Date().toISOString();
     // Self-registration strictly assigns CITIZEN role — never admin
-    db.prepare(`
-      INSERT INTO users (id, email, name, passwordHash, role, ward, emailVerified, createdAt)
-      VALUES (?, ?, ?, ?, 'CITIZEN', ?, 1, ?)
-    `).run(id, cleanEmail, name.trim(), hash, (ward || 'Ward 24 - Devaraja').trim(), nowIso);
+    measureDb(() =>
+      db
+        .prepare(`
+          INSERT INTO users (id, email, name, passwordHash, role, ward, emailVerified, createdAt)
+          VALUES (?, ?, ?, ?, 'CITIZEN', ?, 1, ?)
+        `)
+        .run(id, cleanEmail, name.trim(), hash, (ward || 'Ward 24 - Devaraja').trim(), nowIso)
+    );
 
     const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as Record<string, unknown>;
     const user = rowToUser(userRow);
@@ -408,15 +604,17 @@ export function createApp() {
     res.status(201).json({ token, user });
   });
 
-  app.post('/api/v1/auth/login', rateLimit(40), (req: AuthedRequest, res: Response) => {
+  app.post('/api/v1/auth/login', rateLimit(40), async (req: AuthedRequest, res: Response) => {
     const { email, password } = req.body as { email?: string; password?: string };
     if (!email || !password) {
       return res.status(400).json({ error: 'Email and password are required.', requestId: req.requestId });
     }
-    const row = db.prepare('SELECT * FROM users WHERE email = ?').get(email.trim().toLowerCase()) as
-      | (Record<string, unknown> & { passwordHash: string })
-      | undefined;
-    if (!row || !bcrypt.compareSync(password, row.passwordHash)) {
+    const row = measureDb(() =>
+      db.prepare('SELECT * FROM users WHERE email = ?').get(email.trim().toLowerCase()) as
+        | (Record<string, unknown> & { passwordHash: string })
+        | undefined
+    );
+    if (!row || !(await bcrypt.compare(password, row.passwordHash))) {
       return res.status(401).json({ error: 'Invalid email or password.', requestId: req.requestId });
     }
     const user = rowToUser(row);
@@ -462,7 +660,7 @@ export function createApp() {
     });
   });
 
-  app.post('/api/v1/auth/reset-password', (req: AuthedRequest, res: Response) => {
+  app.post('/api/v1/auth/reset-password', rateLimit(20), async (req: AuthedRequest, res: Response) => {
     const { token, newPassword } = req.body as { token?: string; newPassword?: string };
     if (!token || !newPassword || newPassword.length < 6) {
       return res.status(400).json({ error: 'Valid reset token and password (>=6 chars) required.' });
@@ -473,9 +671,11 @@ export function createApp() {
     if (!row || Date.parse(row.expiresAt) < Date.now()) {
       return res.status(400).json({ error: 'Reset token is invalid or expired.' });
     }
-    const hash = bcrypt.hashSync(newPassword, 8);
-    db.prepare('UPDATE users SET passwordHash = ? WHERE email = ?').run(hash, row.email);
-    db.prepare('UPDATE password_resets SET used = 1 WHERE token = ?').run(token);
+    const hash = await bcrypt.hash(newPassword, 8);
+    db.transaction(() => {
+      db.prepare('UPDATE users SET passwordHash = ? WHERE email = ?').run(hash, row.email);
+      db.prepare('UPDATE password_resets SET used = 1 WHERE token = ?').run(token);
+    })();
     res.json({ message: 'Password updated successfully. You may now sign in.' });
   });
 
@@ -498,7 +698,7 @@ export function createApp() {
     res.json({ user: rowToUser(row) });
   });
 
-  // --- WATER POINTS ---
+  // --- WATER POINTS (SQL PUSHDOWN, PAGINATION & CACHE) ---
   app.get('/api/v1/water-points', (req: Request, res: Response) => {
     const q = String(req.query.q || '').trim().toLowerCase();
     const status = String(req.query.status || 'ALL');
@@ -507,49 +707,92 @@ export function createApp() {
     const page = Math.max(1, Number(req.query.page || 1));
     const limit = Math.min(100, Math.max(1, Number(req.query.limit || 50)));
 
-    let rows = (db.prepare('SELECT * FROM water_points ORDER BY reliabilityScore DESC, name ASC').all() as Record<string, unknown>[]).map(rowToWaterPoint);
+    const cacheKey = `wp:${q}:${status}:${verification}:${ward}:${page}:${limit}`;
+    const cached = publicReadCache.get(cacheKey);
+    if (cached) return res.json(cached);
+
+    const conditions: string[] = [];
+    const params: unknown[] = [];
 
     if (q) {
-      rows = rows.filter(
-        (w) =>
-          w.name.toLowerCase().includes(q) ||
-          w.address.toLowerCase().includes(q) ||
-          w.ward.toLowerCase().includes(q) ||
-          w.code.toLowerCase().includes(q)
-      );
+      const like = `%${q}%`;
+      conditions.push('(LOWER(name) LIKE ? OR LOWER(address) LIKE ? OR LOWER(ward) LIKE ? OR LOWER(code) LIKE ?)');
+      params.push(like, like, like, like);
     }
     if (status !== 'ALL') {
-      rows = rows.filter((w) => w.effectiveStatus === status);
+      conditions.push('effectiveStatus = ?');
+      params.push(status);
     }
     if (verification !== 'ALL') {
-      rows = rows.filter((w) => w.verificationStatus === verification);
+      conditions.push('verificationStatus = ?');
+      params.push(verification);
     }
     if (ward !== 'ALL') {
-      rows = rows.filter((w) => w.ward === ward);
+      conditions.push('ward = ?');
+      params.push(ward);
     }
 
-    const total = rows.length;
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const offset = (page - 1) * limit;
-    const paginated = rows.slice(offset, offset + limit);
-    res.json({
-      waterPoints: paginated,
-      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+
+    const { total, rows } = measureDb(() => {
+      const countRow = db
+        .prepare(`SELECT COUNT(*) as c FROM water_points ${whereClause}`)
+        .get(...params) as { c: number };
+      const dataRows = db
+        .prepare(
+          `SELECT * FROM water_points ${whereClause}
+           ORDER BY reliabilityScore DESC, name ASC
+           LIMIT ? OFFSET ?`
+        )
+        .all(...params, limit, offset) as Record<string, unknown>[];
+      return { total: countRow.c, rows: dataRows };
     });
+
+    const payload = {
+      waterPoints: rows.map(rowToWaterPoint),
+      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+    };
+    publicReadCache.set(cacheKey, payload, 15_000);
+    res.json(payload);
   });
 
   app.get('/api/v1/water-points/:id', optionalAuth, (req: AuthedRequest, res: Response) => {
-    const row = db.prepare('SELECT * FROM water_points WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    const row = measureDb(() =>
+      db.prepare('SELECT * FROM water_points WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined
+    );
     if (!row) return res.status(404).json({ error: 'Water point not found' });
     const wp = rowToWaterPoint(row);
-    const reports = (db.prepare('SELECT * FROM reports WHERE waterPointId = ? ORDER BY createdAt DESC LIMIT 20').all(wp.id) as Record<string, unknown>[])
+    const reports = measureDb(
+      () =>
+        db
+          .prepare('SELECT * FROM reports WHERE waterPointId = ? ORDER BY createdAt DESC LIMIT 20')
+          .all(wp.id) as Record<string, unknown>[]
+    )
       .map(rowToReport)
       .map((r) => sanitizeReportForViewer(r, req.user));
-    const incidents = (db.prepare('SELECT * FROM incidents WHERE waterPointId = ? ORDER BY createdAt DESC LIMIT 20').all(wp.id) as Record<string, unknown>[]).map(rowToIncident);
-    const verifications = (db.prepare('SELECT * FROM verification_records WHERE waterPointId = ? ORDER BY createdAt DESC LIMIT 20').all(wp.id) as Record<string, unknown>[]).map(rowToVerification);
-    const telemetry = (db.prepare('SELECT * FROM device_telemetry WHERE waterPointId = ? ORDER BY recordedAt DESC LIMIT 10').all(wp.id) as Record<string, unknown>[]).map(rowToTelemetry);
-    const allPoints = (db.prepare('SELECT * FROM water_points').all() as Record<string, unknown>[]).map(rowToWaterPoint);
+    const incidents = measureDb(
+      () =>
+        db
+          .prepare('SELECT * FROM incidents WHERE waterPointId = ? ORDER BY createdAt DESC LIMIT 20')
+          .all(wp.id) as Record<string, unknown>[]
+    ).map(rowToIncident);
+    const verifications = measureDb(
+      () =>
+        db
+          .prepare('SELECT * FROM verification_records WHERE waterPointId = ? ORDER BY createdAt DESC LIMIT 20')
+          .all(wp.id) as Record<string, unknown>[]
+    ).map(rowToVerification);
+    const telemetry = measureDb(
+      () =>
+        db
+          .prepare('SELECT * FROM device_telemetry WHERE waterPointId = ? ORDER BY recordedAt DESC LIMIT 10')
+          .all(wp.id) as Record<string, unknown>[]
+    ).map(rowToTelemetry);
+
+    const nearbyCandidates = queryNearbyOperationalCandidates(wp.latitude, wp.longitude, wp.id);
     const assessment = computeReliabilityAssessment(wp, verifications, incidents);
-    const alternatives = findVerifiedAlternatives(wp, allPoints, 4);
+    const alternatives = findVerifiedAlternatives(wp, nearbyCandidates, 4);
 
     res.json({
       waterPoint: wp,
@@ -634,6 +877,7 @@ export function createApp() {
       );
 
       const updated = recalculateAndPersistWaterPoint(id)!;
+      invalidateReadCaches(id);
       recordAudit(req.user!, 'WATER_POINT_CREATED', 'WATER_POINT', id, 'Registered new water point', { code }, req.requestId!);
       broadcastRealtimeEvent('water_point:updated', updated);
       res.status(201).json({ waterPoint: updated });
@@ -693,6 +937,7 @@ export function createApp() {
       );
 
       const updated = recalculateAndPersistWaterPoint(req.params.id)!;
+      invalidateReadCaches(req.params.id);
       recordAudit(
         req.user!,
         'WATER_POINT_UPDATED',
@@ -724,6 +969,7 @@ export function createApp() {
         db.prepare('DELETE FROM water_points WHERE id = ?').run(wpId);
       });
       deleteCascade(req.params.id);
+      invalidateReadCaches(req.params.id);
 
       recordAudit(req.user!, 'WATER_POINT_DELETED', 'WATER_POINT', req.params.id, 'Removed by Super Admin (cascade cleaned child records)', { code: existing.code }, req.requestId!);
       broadcastRealtimeEvent('water_point:updated', { deletedId: req.params.id });
@@ -735,16 +981,14 @@ export function createApp() {
   app.get('/api/v1/reports', optionalAuth, (req: AuthedRequest, res: Response) => {
     const waterPointId = req.query.waterPointId ? String(req.query.waterPointId) : null;
     const mine = req.query.mine === 'true';
+    const page = Math.max(1, Number(req.query.page || 1));
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit || 50)));
+    const offset = (page - 1) * limit;
 
     if (mine && !req.user) {
       return res.status(401).json({ error: 'Authentication required to view personal reports.', requestId: req.requestId });
     }
 
-    let sql = `
-      SELECT r.*, wp.name as waterPointName
-      FROM reports r
-      LEFT JOIN water_points wp ON wp.id = r.waterPointId
-    `;
     const conditions: string[] = [];
     const params: unknown[] = [];
 
@@ -756,11 +1000,29 @@ export function createApp() {
       conditions.push('r.userId = ?');
       params.push(req.user.id);
     }
-    if (conditions.length > 0) sql += ' WHERE ' + conditions.join(' AND ');
-    sql += ' ORDER BY r.createdAt DESC LIMIT 100';
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-    const rows = db.prepare(sql).all(...params) as Record<string, unknown>[];
-    res.json({ reports: rows.map(rowToReport).map((r) => sanitizeReportForViewer(r, req.user)) });
+    const { total, rows } = measureDb(() => {
+      const countRow = db
+        .prepare(`SELECT COUNT(*) as c FROM reports r ${whereClause}`)
+        .get(...params) as { c: number };
+      const dataRows = db
+        .prepare(
+          `SELECT r.*, wp.name as waterPointName
+           FROM reports r
+           LEFT JOIN water_points wp ON wp.id = r.waterPointId
+           ${whereClause}
+           ORDER BY r.createdAt DESC
+           LIMIT ? OFFSET ?`
+        )
+        .all(...params, limit, offset) as Record<string, unknown>[];
+      return { total: countRow.c, rows: dataRows };
+    });
+
+    res.json({
+      reports: rows.map(rowToReport).map((r) => sanitizeReportForViewer(r, req.user)),
+      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+    });
   });
 
   app.get('/api/v1/reports/:id', optionalAuth, (req: AuthedRequest, res: Response) => {
@@ -858,137 +1120,165 @@ export function createApp() {
 
     const reportId = `rep-${crypto.randomUUID().slice(0, 8)}`;
     const nowIso = new Date().toISOString();
+    const recentIncidents = measureDb(
+      () =>
+        db
+          .prepare(`SELECT * FROM incidents WHERE createdAt >= ? ORDER BY createdAt DESC LIMIT 500`)
+          .all(new Date(Date.now() - 14 * 86400 * 1000).toISOString()) as Record<string, unknown>[]
+    ).map(rowToIncident);
 
-    // Link to open incident or create a new SUSPECTED/SUBMITTED incident
-    let incidentId: string | null = null;
-    let updatedIncident: IncidentRecord | null = null;
+    // Atomic transaction guarantees consistent incident counts, stage transitions & idempotency
+    const txResult = measureDb(() =>
+      db.transaction(() => {
+        if (idempotencyKey) {
+          const dupKey = db
+            .prepare('SELECT * FROM reports WHERE idempotencyKey = ? AND userId = ?')
+            .get(idempotencyKey, req.user!.id) as Record<string, unknown> | undefined;
+          if (dupKey) {
+            return { deduplicatedByKey: true as const, report: rowToReport(dupKey) };
+          }
+        }
 
-    if (evalResult.status === 'ACCEPTED') {
-      const openIncRow = db
-        .prepare(`SELECT * FROM incidents WHERE waterPointId = ? AND stage != 'RESOLVED' ORDER BY createdAt DESC LIMIT 1`)
-        .get(waterPointId) as Record<string, unknown> | undefined;
+        let incidentId: string | null = null;
+        let updatedIncident: IncidentRecord | null = null;
 
-      if (openIncRow) {
-        const openInc = rowToIncident(openIncRow);
-        incidentId = openInc.id;
+        if (evalResult.status === 'ACCEPTED') {
+          const openIncRow = db
+            .prepare(`SELECT * FROM incidents WHERE waterPointId = ? AND stage != 'RESOLVED' ORDER BY createdAt DESC LIMIT 1`)
+            .get(waterPointId) as Record<string, unknown> | undefined;
 
-        const distinctUsers = new Set(
-          existingReports
-            .filter((r) => r.incidentId === openInc.id && r.status === 'ACCEPTED')
-            .map((r) => r.userId)
-        );
-        distinctUsers.add(req.user!.id);
+          if (openIncRow) {
+            const openInc = rowToIncident(openIncRow);
+            incidentId = openInc.id;
 
-        const nextStage: IncidentStage =
-          openInc.stage === 'SUBMITTED' || openInc.stage === 'SUSPECTED'
-            ? distinctUsers.size >= 2
-              ? 'CORROBORATED'
-              : 'SUSPECTED'
-            : openInc.stage;
+            const distinctUsers = new Set(
+              existingReports
+                .filter((r) => r.incidentId === openInc.id && r.status === 'ACCEPTED')
+                .map((r) => r.userId)
+            );
+            distinctUsers.add(req.user!.id);
 
-        const allIncidents = (db.prepare('SELECT * FROM incidents').all() as Record<string, unknown>[]).map(rowToIncident);
-        const anomalies = detectStatisticalAnomalies(wp.id, wp.ward, allIncidents);
+            const nextStage: IncidentStage =
+              openInc.stage === 'SUBMITTED' || openInc.stage === 'SUSPECTED'
+                ? distinctUsers.size >= 2
+                  ? 'CORROBORATED'
+                  : 'SUSPECTED'
+                : openInc.stage;
+
+            const anomalies = detectStatisticalAnomalies(wp.id, wp.ward, recentIncidents);
+
+            db.prepare(`
+              UPDATE incidents
+              SET stage = ?,
+                  reportCount = reportCount + 1,
+                  uniqueReporterCount = ?,
+                  severity = CASE WHEN ? = 'CRITICAL' OR severity = 'CRITICAL' THEN 'CRITICAL' WHEN ? = 'HIGH' THEN 'HIGH' ELSE severity END,
+                  anomalyFlagsJson = ?,
+                  updatedAt = ?
+              WHERE id = ?
+            `).run(
+              nextStage,
+              distinctUsers.size,
+              evalResult.severityHint,
+              evalResult.severityHint,
+              JSON.stringify(Array.from(new Set([...openInc.anomalyFlags, ...anomalies]))),
+              nowIso,
+              openInc.id
+            );
+
+            const incRowAfter = db
+              .prepare('SELECT i.*, wp.name as waterPointName, wp.ward as ward FROM incidents i LEFT JOIN water_points wp ON wp.id = i.waterPointId WHERE i.id = ?')
+              .get(openInc.id) as Record<string, unknown>;
+            updatedIncident = rowToIncident(incRowAfter);
+          } else {
+            incidentId = `inc-${crypto.randomUUID().slice(0, 8)}`;
+            const anomalies = detectStatisticalAnomalies(wp.id, wp.ward, recentIncidents);
+            const initialStage: IncidentStage = 'SUSPECTED';
+            const title = `${category.replace(/_/g, ' ')} reported at ${wp.name}`;
+
+            db.prepare(`
+              INSERT INTO incidents (
+                id, waterPointId, stage, severity, category, title, summary,
+                reportCount, uniqueReporterCount, assignedToUserId, overrideReason,
+                anomalyFlagsJson, restorationConfidence, aiSummary, isDemoData, createdAt, updatedAt, resolvedAt
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, NULL, NULL, ?, NULL, NULL, 0, ?, ?, NULL)
+            `).run(
+              incidentId,
+              wp.id,
+              initialStage,
+              evalResult.severityHint,
+              category,
+              title,
+              description.trim(),
+              JSON.stringify(anomalies),
+              nowIso,
+              nowIso
+            );
+
+            const incRowAfter = db
+              .prepare('SELECT i.*, wp.name as waterPointName, wp.ward as ward FROM incidents i LEFT JOIN water_points wp ON wp.id = i.waterPointId WHERE i.id = ?')
+              .get(incidentId) as Record<string, unknown>;
+            updatedIncident = rowToIncident(incRowAfter);
+          }
+
+          const nextReportedStatus: WaterPointStatus =
+            category === 'NO_WATER' || category === 'SUSPECTED_CONTAMINATION'
+              ? 'UNAVAILABLE'
+              : 'DEGRADED';
+
+          db.prepare(`
+            UPDATE water_points
+            SET reportedStatus = ?, evidenceCount = evidenceCount + 1, observationCount = observationCount + 1, updatedAt = ?
+            WHERE id = ?
+          `).run(nextReportedStatus, nowIso, wp.id);
+        }
 
         db.prepare(`
-          UPDATE incidents
-          SET stage = ?,
-              reportCount = reportCount + 1,
-              uniqueReporterCount = ?,
-              severity = CASE WHEN ? = 'CRITICAL' OR severity = 'CRITICAL' THEN 'CRITICAL' WHEN ? = 'HIGH' THEN 'HIGH' ELSE severity END,
-              anomalyFlagsJson = ?,
-              updatedAt = ?
-          WHERE id = ?
+          INSERT INTO reports (
+            id, waterPointId, incidentId, userId, userName, userRole, category, description,
+            latitude, longitude, distanceMeters, photoUrl, confidence, flagsJson, status,
+            idempotencyKey, isDemoData, createdAt
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
         `).run(
-          nextStage,
-          distinctUsers.size,
-          evalResult.severityHint,
-          evalResult.severityHint,
-          JSON.stringify(Array.from(new Set([...openInc.anomalyFlags, ...anomalies]))),
-          nowIso,
-          openInc.id
-        );
-
-        const incRowAfter = db
-          .prepare('SELECT i.*, wp.name as waterPointName, wp.ward as ward FROM incidents i LEFT JOIN water_points wp ON wp.id = i.waterPointId WHERE i.id = ?')
-          .get(openInc.id) as Record<string, unknown>;
-        updatedIncident = rowToIncident(incRowAfter);
-      } else {
-        incidentId = `inc-${crypto.randomUUID().slice(0, 8)}`;
-        const allIncidents = (db.prepare('SELECT * FROM incidents').all() as Record<string, unknown>[]).map(rowToIncident);
-        const anomalies = detectStatisticalAnomalies(wp.id, wp.ward, allIncidents);
-        // CRITICAL: A single unverified citizen report starts as SUSPECTED, never VERIFIED
-        const initialStage: IncidentStage = 'SUSPECTED';
-        const title = `${category.replace(/_/g, ' ')} reported at ${wp.name}`;
-
-        db.prepare(`
-          INSERT INTO incidents (
-            id, waterPointId, stage, severity, category, title, summary,
-            reportCount, uniqueReporterCount, assignedToUserId, overrideReason,
-            anomalyFlagsJson, restorationConfidence, aiSummary, isDemoData, createdAt, updatedAt, resolvedAt
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, NULL, NULL, ?, NULL, NULL, 0, ?, ?, NULL)
-        `).run(
-          incidentId,
+          reportId,
           wp.id,
-          initialStage,
-          evalResult.severityHint,
+          incidentId,
+          req.user!.id,
+          req.user!.name,
+          req.user!.role,
           category,
-          title,
           description.trim(),
-          JSON.stringify(anomalies),
-          nowIso,
+          validatedLat,
+          validatedLon,
+          evalResult.distanceMeters,
+          validatedPhoto,
+          evalResult.confidence,
+          JSON.stringify(evalResult.flags),
+          evalResult.status,
+          idempotencyKey || null,
           nowIso
         );
 
-        const incRowAfter = db
-          .prepare('SELECT i.*, wp.name as waterPointName, wp.ward as ward FROM incidents i LEFT JOIN water_points wp ON wp.id = i.waterPointId WHERE i.id = ?')
-          .get(incidentId) as Record<string, unknown>;
-        updatedIncident = rowToIncident(incRowAfter);
-      }
-
-      // Update reportedStatus on water point without fabricating adminVerifiedStatus
-      const nextReportedStatus: WaterPointStatus =
-        category === 'NO_WATER' || category === 'SUSPECTED_CONTAMINATION'
-          ? 'UNAVAILABLE'
-          : 'DEGRADED';
-
-      db.prepare(`
-        UPDATE water_points
-        SET reportedStatus = ?, evidenceCount = evidenceCount + 1, observationCount = observationCount + 1, updatedAt = ?
-        WHERE id = ?
-      `).run(nextReportedStatus, nowIso, wp.id);
-    }
-
-    db.prepare(`
-      INSERT INTO reports (
-        id, waterPointId, incidentId, userId, userName, userRole, category, description,
-        latitude, longitude, distanceMeters, photoUrl, confidence, flagsJson, status,
-        idempotencyKey, isDemoData, createdAt
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-    `).run(
-      reportId,
-      wp.id,
-      incidentId,
-      req.user!.id,
-      req.user!.name,
-      req.user!.role,
-      category,
-      description.trim(),
-      validatedLat,
-      validatedLon,
-      evalResult.distanceMeters,
-      validatedPhoto,
-      evalResult.confidence,
-      JSON.stringify(evalResult.flags),
-      evalResult.status,
-      idempotencyKey || null,
-      nowIso
+        const updatedWp = recalculateAndPersistWaterPoint(wp.id)!;
+        const reportRow = db
+          .prepare('SELECT r.*, wp.name as waterPointName FROM reports r LEFT JOIN water_points wp ON wp.id = r.waterPointId WHERE r.id = ?')
+          .get(reportId) as Record<string, unknown>;
+        return {
+          deduplicatedByKey: false as const,
+          report: rowToReport(reportRow),
+          incidentId,
+          updatedIncident,
+          updatedWp,
+        };
+      })()
     );
 
-    const updatedWp = recalculateAndPersistWaterPoint(wp.id)!;
-    const reportRow = db
-      .prepare('SELECT r.*, wp.name as waterPointName FROM reports r LEFT JOIN water_points wp ON wp.id = r.waterPointId WHERE r.id = ?')
-      .get(reportId) as Record<string, unknown>;
-    const report = rowToReport(reportRow);
+    if (txResult.deduplicatedByKey) {
+      return res.status(200).json({ report: txResult.report, deduplicatedByKey: true });
+    }
+
+    const { report, incidentId, updatedIncident, updatedWp } = txResult;
+    invalidateReadCaches(wp.id);
 
     if (evalResult.status === 'ACCEPTED') {
       createNotification(
@@ -1005,8 +1295,8 @@ export function createApp() {
     if (updatedIncident) broadcastRealtimeEvent('incident:updated', updatedIncident);
     broadcastRealtimeEvent('water_point:updated', updatedWp);
 
-    const allPoints = (db.prepare('SELECT * FROM water_points').all() as Record<string, unknown>[]).map(rowToWaterPoint);
-    const alternatives = findVerifiedAlternatives(updatedWp, allPoints, 4);
+    const nearbyCandidates = queryNearbyOperationalCandidates(updatedWp.latitude, updatedWp.longitude, updatedWp.id);
+    const alternatives = findVerifiedAlternatives(updatedWp, nearbyCandidates, 4);
 
     res.status(201).json({
       report,
@@ -1022,7 +1312,9 @@ export function createApp() {
     authenticateToken,
     requireRole('OPS_MANAGER', 'SUPER_ADMIN'),
     (req: AuthedRequest, res: Response) => {
-      const existing = db.prepare('SELECT id FROM reports WHERE id = ?').get(req.params.id);
+      const existing = db.prepare('SELECT id, waterPointId FROM reports WHERE id = ?').get(req.params.id) as
+        | { id: string; waterPointId: string }
+        | undefined;
       if (!existing) return res.status(404).json({ error: 'Report not found.' });
       const { status, reason } = req.body as { status?: string; reason?: string };
       const allowedStatuses = ['ACCEPTED', 'MODERATED', 'DUPLICATE_SUPPRESSED', 'SUSPECTED'];
@@ -1030,29 +1322,49 @@ export function createApp() {
         return res.status(400).json({ error: 'Valid moderation status required.' });
       }
       db.prepare('UPDATE reports SET status = ? WHERE id = ?').run(status, req.params.id);
+      invalidateReadCaches(existing.waterPointId);
       recordAudit(req.user!, 'REPORT_MODERATED', 'REPORT', req.params.id, reason || 'Report moderated', { status }, req.requestId!);
       const row = db.prepare('SELECT * FROM reports WHERE id = ?').get(req.params.id) as Record<string, unknown>;
       res.json({ report: rowToReport(row) });
     }
   );
 
-  // --- INCIDENTS ---
+  // --- INCIDENTS (PAGINATED) ---
   app.get('/api/v1/incidents', (req: Request, res: Response) => {
     const stage = req.query.stage ? String(req.query.stage) : 'ALL';
-    let sql = `
-      SELECT i.*, wp.name as waterPointName, wp.ward as ward, u.name as assignedToName
-      FROM incidents i
-      LEFT JOIN water_points wp ON wp.id = i.waterPointId
-      LEFT JOIN users u ON u.id = i.assignedToUserId
-    `;
+    const page = Math.max(1, Number(req.query.page || 1));
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit || 50)));
+    const offset = (page - 1) * limit;
+
     const params: unknown[] = [];
+    let whereClause = '';
     if (stage !== 'ALL') {
-      sql += ' WHERE i.stage = ?';
+      whereClause = ' WHERE i.stage = ?';
       params.push(stage);
     }
-    sql += ' ORDER BY i.updatedAt DESC LIMIT 100';
-    const rows = db.prepare(sql).all(...params) as Record<string, unknown>[];
-    res.json({ incidents: rows.map(rowToIncident) });
+
+    const { total, rows } = measureDb(() => {
+      const countRow = db
+        .prepare(`SELECT COUNT(*) as c FROM incidents i ${whereClause}`)
+        .get(...params) as { c: number };
+      const dataRows = db
+        .prepare(
+          `SELECT i.*, wp.name as waterPointName, wp.ward as ward, u.name as assignedToName
+           FROM incidents i
+           LEFT JOIN water_points wp ON wp.id = i.waterPointId
+           LEFT JOIN users u ON u.id = i.assignedToUserId
+           ${whereClause}
+           ORDER BY i.updatedAt DESC
+           LIMIT ? OFFSET ?`
+        )
+        .all(...params, limit, offset) as Record<string, unknown>[];
+      return { total: countRow.c, rows: dataRows };
+    });
+
+    res.json({
+      incidents: rows.map(rowToIncident),
+      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+    });
   });
 
   app.post(
@@ -1096,6 +1408,7 @@ export function createApp() {
         waterPointId
       );
       const wp = recalculateAndPersistWaterPoint(waterPointId);
+      invalidateReadCaches(waterPointId);
       const row = db
         .prepare('SELECT i.*, wp.name as waterPointName, wp.ward as ward FROM incidents i LEFT JOIN water_points wp ON wp.id = i.waterPointId WHERE i.id = ?')
         .get(id) as Record<string, unknown>;
@@ -1227,6 +1540,7 @@ export function createApp() {
       }
 
       const updatedWp = recalculateAndPersistWaterPoint(existing.waterPointId);
+      invalidateReadCaches(existing.waterPointId);
       const incRow = db
         .prepare('SELECT i.*, wp.name as waterPointName, wp.ward as ward, u.name as assignedToName FROM incidents i LEFT JOIN water_points wp ON wp.id = i.waterPointId LEFT JOIN users u ON u.id = i.assignedToUserId WHERE i.id = ?')
         .get(existing.id) as Record<string, unknown>;
@@ -1416,6 +1730,7 @@ export function createApp() {
       }
 
       const updatedWp = recalculateAndPersistWaterPoint(waterPointId)!;
+      invalidateReadCaches(waterPointId);
       const verRow = db.prepare('SELECT * FROM verification_records WHERE id = ?').get(id) as Record<string, unknown>;
       const verification = rowToVerification(verRow);
 
@@ -1434,21 +1749,40 @@ export function createApp() {
     }
   );
 
-  // --- MAINTENANCE JOBS (FIELD OPERATIONS) ---
+  // --- MAINTENANCE JOBS (FIELD OPERATIONS, PAGINATED) ---
   app.get('/api/v1/maintenance', authenticateToken, (req: AuthedRequest, res: Response) => {
-    let sql = `
-      SELECT j.*, wp.name as waterPointName, wp.ward as ward, wp.latitude as latitude, wp.longitude as longitude
-      FROM maintenance_jobs j
-      LEFT JOIN water_points wp ON wp.id = j.waterPointId
-    `;
+    const page = Math.max(1, Number(req.query.page || 1));
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit || 50)));
+    const offset = (page - 1) * limit;
+
     const params: unknown[] = [];
+    let whereClause = '';
     if (req.user!.role === 'FIELD_WORKER') {
-      sql += ' WHERE j.assignedToId = ?';
+      whereClause = ' WHERE j.assignedToId = ?';
       params.push(req.user!.id);
     }
-    sql += ' ORDER BY j.createdAt DESC';
-    const rows = db.prepare(sql).all(...params) as Record<string, unknown>[];
-    res.json({ jobs: rows.map(rowToMaintenance) });
+
+    const { total, rows } = measureDb(() => {
+      const countRow = db
+        .prepare(`SELECT COUNT(*) as c FROM maintenance_jobs j ${whereClause}`)
+        .get(...params) as { c: number };
+      const dataRows = db
+        .prepare(
+          `SELECT j.*, wp.name as waterPointName, wp.ward as ward, wp.latitude as latitude, wp.longitude as longitude
+           FROM maintenance_jobs j
+           LEFT JOIN water_points wp ON wp.id = j.waterPointId
+           ${whereClause}
+           ORDER BY j.createdAt DESC
+           LIMIT ? OFFSET ?`
+        )
+        .all(...params, limit, offset) as Record<string, unknown>[];
+      return { total: countRow.c, rows: dataRows };
+    });
+
+    res.json({
+      jobs: rows.map(rowToMaintenance),
+      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+    });
   });
 
   app.post(
@@ -1586,6 +1920,7 @@ export function createApp() {
       }
 
       const updatedWp = recalculateAndPersistWaterPoint(existing.waterPointId);
+      invalidateReadCaches(existing.waterPointId);
       const jobRow = db
         .prepare('SELECT j.*, wp.name as waterPointName, wp.ward as ward, wp.latitude as latitude, wp.longitude as longitude FROM maintenance_jobs j LEFT JOIN water_points wp ON wp.id = j.waterPointId WHERE j.id = ?')
         .get(existing.id) as Record<string, unknown>;
@@ -1607,15 +1942,33 @@ export function createApp() {
   app.get('/api/v1/notifications', optionalAuth, (req: AuthedRequest, res: Response) => {
     const role = req.user?.role || 'CITIZEN';
     const userId = req.user?.id || '';
-    const rows = db
-      .prepare(`
-        SELECT * FROM notifications
-        WHERE (userId IS NOT NULL AND userId = ?)
-           OR (userId IS NULL AND (targetRole = 'ALL' OR targetRole = ?))
-        ORDER BY createdAt DESC LIMIT 40
-      `)
-      .all(userId, role) as Record<string, unknown>[];
-    res.json({ notifications: rows.map(rowToNotification) });
+    const page = Math.max(1, Number(req.query.page || 1));
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit || 40)));
+    const offset = (page - 1) * limit;
+
+    const { total, rows } = measureDb(() => {
+      const countRow = db
+        .prepare(
+          `SELECT COUNT(*) as c FROM notifications
+           WHERE (userId IS NOT NULL AND userId = ?)
+              OR (userId IS NULL AND (targetRole = 'ALL' OR targetRole = ?))`
+        )
+        .get(userId, role) as { c: number };
+      const dataRows = db
+        .prepare(
+          `SELECT * FROM notifications
+           WHERE (userId IS NOT NULL AND userId = ?)
+              OR (userId IS NULL AND (targetRole = 'ALL' OR targetRole = ?))
+           ORDER BY createdAt DESC LIMIT ? OFFSET ?`
+        )
+        .all(userId, role, limit, offset) as Record<string, unknown>[];
+      return { total: countRow.c, rows: dataRows };
+    });
+
+    res.json({
+      notifications: rows.map(rowToNotification),
+      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+    });
   });
 
   app.post('/api/v1/notifications/proximity-check', optionalAuth, rateLimit(60), (req: AuthedRequest, res: Response) => {
@@ -1744,12 +2097,17 @@ export function createApp() {
     res.json({ read: true });
   });
 
-  // --- ANALYTICS & EXPORTS ---
+  // --- ANALYTICS & EXPORTS (CACHED 15s, INVALIDATED ON WRITES) ---
   app.get('/api/v1/analytics/overview', (_req: Request, res: Response) => {
-    const points = (db.prepare('SELECT * FROM water_points').all() as Record<string, unknown>[]).map(rowToWaterPoint);
-    const incidents = (db.prepare('SELECT * FROM incidents').all() as Record<string, unknown>[]).map(rowToIncident);
-    const verifications = (db.prepare('SELECT * FROM verification_records ORDER BY createdAt DESC LIMIT 10').all() as Record<string, unknown>[]).map(rowToVerification);
-    const audits = (db.prepare('SELECT * FROM audit_logs ORDER BY createdAt DESC LIMIT 15').all() as Record<string, unknown>[]).map(rowToAuditLog);
+    const cached = publicReadCache.get('analytics:overview');
+    if (cached) return res.json(cached);
+
+    const { points, incidents, verifications, audits } = measureDb(() => ({
+      points: (db.prepare('SELECT * FROM water_points').all() as Record<string, unknown>[]).map(rowToWaterPoint),
+      incidents: (db.prepare('SELECT * FROM incidents').all() as Record<string, unknown>[]).map(rowToIncident),
+      verifications: (db.prepare('SELECT * FROM verification_records ORDER BY createdAt DESC LIMIT 10').all() as Record<string, unknown>[]).map(rowToVerification),
+      audits: (db.prepare('SELECT * FROM audit_logs ORDER BY createdAt DESC LIMIT 15').all() as Record<string, unknown>[]).map(rowToAuditLog),
+    }));
 
     const totalWaterPoints = points.length;
     const operationalPoints = points.filter((p) => p.effectiveStatus === 'OPERATIONAL').length;
@@ -1763,7 +2121,6 @@ export function createApp() {
     const restorationRequests = incidents.filter((i) => i.stage === 'RESTORATION_CHECK').length;
     const resolvedIncidents = incidents.filter((i) => i.stage === 'RESOLVED').length;
 
-    // Average verification time in hours for verified/resolved incidents
     const verifiedDurationsHours = incidents
       .filter((i) => ['VERIFIED', 'ASSIGNED', 'REPAIR_IN_PROGRESS', 'RESTORATION_CHECK', 'RESOLVED'].includes(i.stage))
       .map((i) => Math.max(0.5, (Date.parse(i.updatedAt) - Date.parse(i.createdAt)) / 3600000));
@@ -1785,7 +2142,7 @@ export function createApp() {
         ? Math.round(points.reduce((s, p) => s + p.reliabilityScore, 0) / points.length)
         : 0;
 
-    res.json({
+    const payload = {
       totals: {
         totalWaterPoints,
         operationalPoints,
@@ -1808,14 +2165,20 @@ export function createApp() {
       recentVerifications: verifications,
       recentActivities: audits,
       metricProvenance: 'All counts and averages computed directly from SQLite database records.',
-    });
+    };
+    publicReadCache.set('analytics:overview', payload, 15_000);
+    res.json(payload);
   });
 
   app.get('/api/v1/analytics/reliability', (_req: Request, res: Response) => {
-    const points = (db.prepare('SELECT * FROM water_points').all() as Record<string, unknown>[]).map(rowToWaterPoint);
-    const incidents = (db.prepare('SELECT * FROM incidents').all() as Record<string, unknown>[]).map(rowToIncident);
+    const cached = publicReadCache.get('analytics:reliability');
+    if (cached) return res.json(cached);
 
-    // Ward-wise breakdown
+    const { points, incidents } = measureDb(() => ({
+      points: (db.prepare('SELECT * FROM water_points').all() as Record<string, unknown>[]).map(rowToWaterPoint),
+      incidents: (db.prepare('SELECT * FROM incidents').all() as Record<string, unknown>[]).map(rowToIncident),
+    }));
+
     const wardMap = new Map<string, { ward: string; total: number; operational: number; avgScoreSum: number; incidentCount: number }>();
     for (const p of points) {
       const curr = wardMap.get(p.ward) || { ward: p.ward, total: 0, operational: 0, avgScoreSum: 0, incidentCount: 0 };
@@ -1824,10 +2187,11 @@ export function createApp() {
       curr.avgScoreSum += p.reliabilityScore;
       wardMap.set(p.ward, curr);
     }
+    const pointWardById = new Map(points.map((p) => [p.id, p.ward]));
     for (const inc of incidents) {
-      const wp = points.find((p) => p.id === inc.waterPointId);
-      if (wp && wardMap.has(wp.ward)) {
-        wardMap.get(wp.ward)!.incidentCount++;
+      const ward = pointWardById.get(inc.waterPointId);
+      if (ward && wardMap.has(ward)) {
+        wardMap.get(ward)!.incidentCount++;
       }
     }
 
@@ -1840,7 +2204,6 @@ export function createApp() {
       incidentCount: w.incidentCount,
     }));
 
-    // Incident category counts (actual observed)
     const categoryCounts: Record<string, number> = {
       NO_WATER: 0,
       LOW_FLOW: 0,
@@ -1852,7 +2215,6 @@ export function createApp() {
       categoryCounts[inc.category] = (categoryCounts[inc.category] || 0) + 1;
     }
 
-    // Repeat failure hotspots
     const pointFailCounts = new Map<string, number>();
     for (const inc of incidents) {
       pointFailCounts.set(inc.waterPointId, (pointFailCounts.get(inc.waterPointId) || 0) + 1);
@@ -1869,7 +2231,7 @@ export function createApp() {
       .filter((x) => x.incidentCount > 0)
       .sort((a, b) => b.incidentCount - a.incidentCount);
 
-    res.json({
+    const payload = {
       wardBreakdown,
       categoryCounts,
       repeatLocations,
@@ -1881,11 +2243,18 @@ export function createApp() {
         status: p.effectiveStatus,
         hasSufficientObservations: p.observationCount >= 5,
       })),
-    });
+    };
+    publicReadCache.set('analytics:reliability', payload, 15_000);
+    res.json(payload);
   });
 
   app.get('/api/v1/analytics/restoration', (_req: Request, res: Response) => {
-    const incidents = (db.prepare('SELECT * FROM incidents').all() as Record<string, unknown>[]).map(rowToIncident);
+    const cached = publicReadCache.get('analytics:restoration');
+    if (cached) return res.json(cached);
+
+    const incidents = measureDb(() =>
+      (db.prepare(`SELECT * FROM incidents WHERE stage IN ('RESOLVED', 'RESTORATION_CHECK')`).all() as Record<string, unknown>[]).map(rowToIncident)
+    );
     const resolved = incidents.filter((i) => i.stage === 'RESOLVED' && i.resolvedAt);
     const avgRestorationHours =
       resolved.length > 0
@@ -1897,16 +2266,20 @@ export function createApp() {
           )
         : null;
 
-    res.json({
+    const payload = {
       totalResolved: resolved.length,
       pendingRestorationCheck: incidents.filter((i) => i.stage === 'RESTORATION_CHECK').length,
       avgRestorationHours,
       resolvedHistory: resolved,
-    });
+    };
+    publicReadCache.set('analytics:restoration', payload, 15_000);
+    res.json(payload);
   });
 
   app.get('/api/v1/analytics/export.csv', (_req: Request, res: Response) => {
-    const points = (db.prepare('SELECT * FROM water_points ORDER BY code ASC').all() as Record<string, unknown>[]).map(rowToWaterPoint);
+    const points = measureDb(() =>
+      (db.prepare('SELECT * FROM water_points ORDER BY code ASC').all() as Record<string, unknown>[]).map(rowToWaterPoint)
+    );
     const headers = [
       'Code',
       'Name',
@@ -1958,23 +2331,33 @@ export function createApp() {
     res.send(lines.join('\n'));
   });
 
-  // --- HYBRID AI INTELLIGENCE LAYER ---
-  app.post('/api/v1/ai/analyze', authenticateToken, rateLimit(20), async (req: AuthedRequest, res: Response) => {
-    const { waterPointId } = req.body as { waterPointId?: string };
-    if (!waterPointId) return res.status(400).json({ error: 'waterPointId is required.' });
+  // --- HYBRID AI INTELLIGENCE LAYER (RATE LIMITED + PER-USER DAILY QUOTA + CIRCUIT BREAKER) ---
+  app.post(
+    '/api/v1/ai/analyze',
+    authenticateToken,
+    rateLimit(15),
+    rateLimit(120, 86_400_000, 'ai-daily-quota'),
+    async (req: AuthedRequest, res: Response) => {
+      const { waterPointId } = req.body as { waterPointId?: string };
+      if (!waterPointId) return res.status(400).json({ error: 'waterPointId is required.' });
 
-    const wpRow = db.prepare('SELECT * FROM water_points WHERE id = ?').get(waterPointId) as Record<string, unknown> | undefined;
-    if (!wpRow) return res.status(404).json({ error: 'Water point not found' });
+      const wpRow = measureDb(() =>
+        db.prepare('SELECT * FROM water_points WHERE id = ?').get(waterPointId) as Record<string, unknown> | undefined
+      );
+      if (!wpRow) return res.status(404).json({ error: 'Water point not found' });
 
-    const wp = rowToWaterPoint(wpRow);
-    const incidents = (db.prepare('SELECT * FROM incidents WHERE waterPointId = ? ORDER BY createdAt DESC').all(waterPointId) as Record<string, unknown>[]).map(rowToIncident);
-    const reports = (db.prepare('SELECT * FROM reports WHERE waterPointId = ? ORDER BY createdAt DESC').all(waterPointId) as Record<string, unknown>[]).map(rowToReport);
-    const verifications = (db.prepare('SELECT * FROM verification_records WHERE waterPointId = ? ORDER BY createdAt DESC').all(waterPointId) as Record<string, unknown>[]).map(rowToVerification);
-    const allIncidents = (db.prepare('SELECT * FROM incidents').all() as Record<string, unknown>[]).map(rowToIncident);
+      const wp = rowToWaterPoint(wpRow);
+      const { incidents, reports, verifications, allIncidents } = measureDb(() => ({
+        incidents: (db.prepare('SELECT * FROM incidents WHERE waterPointId = ? ORDER BY createdAt DESC LIMIT 25').all(waterPointId) as Record<string, unknown>[]).map(rowToIncident),
+        reports: (db.prepare('SELECT * FROM reports WHERE waterPointId = ? ORDER BY createdAt DESC LIMIT 20').all(waterPointId) as Record<string, unknown>[]).map(rowToReport),
+        verifications: (db.prepare('SELECT * FROM verification_records WHERE waterPointId = ? ORDER BY createdAt DESC LIMIT 20').all(waterPointId) as Record<string, unknown>[]).map(rowToVerification),
+        allIncidents: (db.prepare('SELECT * FROM incidents ORDER BY createdAt DESC LIMIT 300').all() as Record<string, unknown>[]).map(rowToIncident),
+      }));
 
-    const analysis = await analyzeWaterPointIntelligence(wp, incidents, reports, verifications, allIncidents);
-    res.json({ analysis });
-  });
+      const analysis = await analyzeWaterPointIntelligence(wp, incidents, reports, verifications, allIncidents);
+      res.json({ analysis });
+    }
+  );
 
   // --- OPTIONAL IOT TELEMETRY INGESTION ---
   app.post('/api/v1/telemetry', authenticateToken, requireRole('OPS_MANAGER', 'SUPER_ADMIN'), (req: AuthedRequest, res: Response) => {
@@ -2005,25 +2388,43 @@ export function createApp() {
     const operational = flowLpm >= 4 && pressureBar >= 0.9 ? 1 : 0;
     const sensorStatus: WaterPointStatus = flowLpm <= 0.2 ? 'UNAVAILABLE' : flowLpm < 4 ? 'DEGRADED' : 'OPERATIONAL';
 
-    db.prepare(`
-      INSERT INTO device_telemetry (id, waterPointId, flowLpm, pressureBar, tdsPpm, sensorConfirmedOperational, recordedAt)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(id, waterPointId, flowLpm, pressureBar, tdsPpm ?? 150, operational, nowIso);
+    const updatedWp = db.transaction(() => {
+      db.prepare(`
+        INSERT INTO device_telemetry (id, waterPointId, flowLpm, pressureBar, tdsPpm, sensorConfirmedOperational, recordedAt)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(id, waterPointId, flowLpm, pressureBar, tdsPpm ?? 150, operational, nowIso);
 
-    db.prepare(`UPDATE water_points SET sensorStatus = ?, observationCount = observationCount + 1, updatedAt = ? WHERE id = ?`).run(
-      sensorStatus,
-      nowIso,
-      waterPointId
-    );
-    const updatedWp = recalculateAndPersistWaterPoint(waterPointId);
+      db.prepare(`UPDATE water_points SET sensorStatus = ?, observationCount = observationCount + 1, updatedAt = ? WHERE id = ?`).run(
+        sensorStatus,
+        nowIso,
+        waterPointId
+      );
+      return recalculateAndPersistWaterPoint(waterPointId);
+    })();
+
+    invalidateReadCaches(waterPointId);
     if (updatedWp) broadcastRealtimeEvent('water_point:updated', updatedWp);
     res.status(201).json({ waterPoint: updatedWp });
   });
 
-  // --- ADMIN & GOVERNANCE CONSOLE ---
-  app.get('/api/v1/admin/users', authenticateToken, requireRole('OPS_MANAGER', 'SUPER_ADMIN'), (_req: Request, res: Response) => {
-    const rows = db.prepare('SELECT * FROM users ORDER BY createdAt DESC').all() as Record<string, unknown>[];
-    res.json({ users: rows.map(rowToUser) });
+  // --- ADMIN & GOVERNANCE CONSOLE (PAGINATED) ---
+  app.get('/api/v1/admin/users', authenticateToken, requireRole('OPS_MANAGER', 'SUPER_ADMIN'), (req: Request, res: Response) => {
+    const page = Math.max(1, Number(req.query.page || 1));
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit || 50)));
+    const offset = (page - 1) * limit;
+
+    const { total, rows } = measureDb(() => {
+      const countRow = db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number };
+      const dataRows = db
+        .prepare('SELECT * FROM users ORDER BY createdAt DESC LIMIT ? OFFSET ?')
+        .all(limit, offset) as Record<string, unknown>[];
+      return { total: countRow.c, rows: dataRows };
+    });
+
+    res.json({
+      users: rows.map(rowToUser),
+      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+    });
   });
 
   app.patch('/api/v1/admin/users/:id/role', authenticateToken, requireRole('SUPER_ADMIN'), (req: AuthedRequest, res: Response) => {
@@ -2040,9 +2441,23 @@ export function createApp() {
     res.json({ user: rowToUser(row) });
   });
 
-  app.get('/api/v1/admin/audit-logs', authenticateToken, requireRole('OPS_MANAGER', 'SUPER_ADMIN'), (_req: Request, res: Response) => {
-    const rows = db.prepare('SELECT * FROM audit_logs ORDER BY createdAt DESC LIMIT 100').all() as Record<string, unknown>[];
-    res.json({ auditLogs: rows.map(rowToAuditLog) });
+  app.get('/api/v1/admin/audit-logs', authenticateToken, requireRole('OPS_MANAGER', 'SUPER_ADMIN'), (req: Request, res: Response) => {
+    const page = Math.max(1, Number(req.query.page || 1));
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit || 50)));
+    const offset = (page - 1) * limit;
+
+    const { total, rows } = measureDb(() => {
+      const countRow = db.prepare('SELECT COUNT(*) as c FROM audit_logs').get() as { c: number };
+      const dataRows = db
+        .prepare('SELECT * FROM audit_logs ORDER BY createdAt DESC LIMIT ? OFFSET ?')
+        .all(limit, offset) as Record<string, unknown>[];
+      return { total: countRow.c, rows: dataRows };
+    });
+
+    res.json({
+      auditLogs: rows.map(rowToAuditLog),
+      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+    });
   });
 
   return app;
@@ -2051,6 +2466,11 @@ export function createApp() {
 async function startServer() {
   const app = createApp();
   const server = http.createServer(app);
+  // Keep-Alive > Cloud Run / GCLB 60s idle timeout to prevent premature 502 resets
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+  server.requestTimeout = 30_000;
+
   attachRealtimeWebSocket(server);
 
   const isProd = process.env.NODE_ENV === 'production';
@@ -2064,8 +2484,21 @@ async function startServer() {
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir));
+      app.use(
+        express.static(distDir, {
+          setHeaders: (res, filePath) => {
+            if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+              res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            } else if (filePath.endsWith('sw.js') || filePath.endsWith('index.html')) {
+              res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+            } else {
+              res.setHeader('Cache-Control', 'public, max-age=3600');
+            }
+          },
+        })
+      );
       app.get('*', (_req, res) => {
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
         res.sendFile(path.join(distDir, 'index.html'));
       });
     }
@@ -2075,6 +2508,34 @@ async function startServer() {
   server.listen(port, '0.0.0.0', () => {
     console.log(`NEERTRACE INDIA server listening on http://localhost:${port}`);
   });
+
+  const gracefulShutdown = (signal: string) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`[NEERTRACE] Received ${signal}, draining connections...`);
+    closeRealtimeWebSocket();
+    server.close(() => {
+      try {
+        runWalCheckpoint();
+        db.close();
+      } catch {
+        // Ignore if already closed
+      }
+      process.exit(0);
+    });
+    const forceTimer = setTimeout(() => {
+      try {
+        db.close();
+      } catch {
+        // Ignore
+      }
+      process.exit(1);
+    }, 10_000);
+    forceTimer.unref?.();
+  };
+
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
 // Start HTTP server only when executed directly (allows integration tests to import createApp)

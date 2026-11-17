@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Camera, Database, Navigation, Radio, RefreshCw, Trash2, Wrench } from 'lucide-react';
 import type { MaintenanceJob, ProximityAlertMatch, UserRecord, WaterPoint } from '../../shared/types';
 import { apiFetch } from '../utils/api';
+import { compressImageFile } from '../utils/imageCompress';
+import { VirtualList } from './VirtualList';
 import {
   enqueuePendingSubmission,
   getCachedWaterPointsSnapshot,
@@ -168,20 +170,20 @@ export function FieldWorkerView({
     }
   };
 
-  const handleOfflinePhotoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleOfflinePhotoChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 1_800_000) {
-      setError('Offline inspection photo must be under 1.8MB.');
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setOfflinePhotoUrl(reader.result);
+    setError(null);
+    try {
+      const compressed = await compressImageFile(file, { maxEdgePx: 1280, quality: 0.78 });
+      if (compressed.length > 2_500_000) {
+        setError('Compressed offline inspection photo still exceeds 1.8MB limit.');
+        return;
       }
-    };
-    reader.readAsDataURL(file);
+      setOfflinePhotoUrl(compressed);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to process photo.');
+    }
   };
 
   const queueOfflineCheck = async (e: React.FormEvent) => {
@@ -467,9 +469,14 @@ export function FieldWorkerView({
                 {cachedWaterPoints.length} cached{cachedSnapshotAt ? ` · ${new Date(cachedSnapshotAt).toLocaleTimeString()}` : ''}
               </span>
             </div>
-            <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 text-xs">
-              {cachedWaterPoints.map((wp) => (
-                <div key={wp.id} className="py-2 flex items-center justify-between gap-2">
+            <VirtualList
+              items={cachedWaterPoints}
+              itemHeight={54}
+              containerHeight={224}
+              className="divide-y divide-slate-100 dark:divide-slate-800 text-xs"
+              getKey={(wp) => wp.id}
+              renderItem={(wp) => (
+                <div className="py-2 flex items-center justify-between gap-2">
                   <div className="min-w-0">
                     <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
                       {wp.name}
@@ -480,8 +487,8 @@ export function FieldWorkerView({
                   </div>
                   <StatusText status={wp.effectiveStatus} />
                 </div>
-              ))}
-            </div>
+              )}
+            />
           </section>
         </section>
 

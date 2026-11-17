@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { db, recalculateAndPersistWaterPoint } from './db';
 import type { WaterPointCategory } from '../shared/types';
+import { CircuitBreaker, CircuitOpenError, withRetry } from './resilience';
 
 export interface OsmSyncResult {
   imported: number;
@@ -14,13 +15,24 @@ const OVERPASS_ENDPOINTS = [
   'https://overpass.kumi.systems/api/interpreter',
 ];
 
+const osmBreaker = new CircuitBreaker({
+  name: 'osm-overpass',
+  failureThreshold: 3,
+  resetTimeoutMs: 60_000,
+});
+
 let lastOsmSyncAt = 0;
 
-async function fetchWithRetry(url: string, body: string, retries = 2): Promise<Response> {
-  let attempt = 0;
-  let lastError: unknown = null;
-  while (attempt <= retries) {
-    try {
+export function getOsmAdapterStatus() {
+  return {
+    breaker: osmBreaker.snapshot(),
+    lastSyncAttemptAt: lastOsmSyncAt ? new Date(lastOsmSyncAt).toISOString() : null,
+  };
+}
+
+async function fetchOverpassWithRetry(url: string, body: string): Promise<Response> {
+  return withRetry(
+    async () => {
       const res = await fetch(url, {
         method: 'POST',
         headers: {
@@ -30,19 +42,17 @@ async function fetchWithRetry(url: string, body: string, retries = 2): Promise<R
         body: `data=${encodeURIComponent(body)}`,
         signal: AbortSignal.timeout(7000),
       });
-      if (res.ok) return res;
-      if (res.status === 429 || res.status >= 500) {
-        lastError = new Error(`HTTP ${res.status}`);
-      } else {
-        return res;
+      if (!res.ok && (res.status === 429 || res.status >= 500)) {
+        throw new Error(`Overpass HTTP ${res.status}`);
       }
-    } catch (err) {
-      lastError = err;
+      return res;
+    },
+    {
+      maxRetries: 1,
+      baseDelayMs: 350,
+      maxDelayMs: 1400,
     }
-    attempt++;
-    await new Promise((r) => setTimeout(r, 350 * Math.pow(2, attempt)));
-  }
-  throw lastError instanceof Error ? lastError : new Error('Overpass request failed');
+  );
 }
 
 /**
@@ -67,34 +77,54 @@ export async function syncMysuruOsmWaterPoints(): Promise<OsmSyncResult> {
   let elements: Array<{ id: number; lat: number; lon: number; tags?: Record<string, string> }> = [];
   let endpointWorked = false;
 
-  for (const endpoint of OVERPASS_ENDPOINTS) {
-    try {
-      const res = await fetchWithRetry(endpoint, query, 1);
-      if (res.ok) {
-        const json = (await res.json()) as {
-          elements?: Array<{ id: number; lat: number; lon: number; tags?: Record<string, string> }>;
-        };
-        if (Array.isArray(json.elements)) {
-          elements = json.elements;
-          endpointWorked = true;
-          break;
+  try {
+    elements = await osmBreaker.execute(async () => {
+      for (const endpoint of OVERPASS_ENDPOINTS) {
+        try {
+          const res = await fetchOverpassWithRetry(endpoint, query);
+          if (res.ok) {
+            const json = (await res.json()) as {
+              elements?: Array<{ id: number; lat: number; lon: number; tags?: Record<string, string> }>;
+            };
+            if (Array.isArray(json.elements)) {
+              endpointWorked = true;
+              return json.elements;
+            }
+          }
+        } catch {
+          // Try next Overpass mirror
         }
       }
-    } catch {
-      // Try next Overpass mirror
-    }
-  }
-
-  const nowIso = new Date().toISOString();
-  if (!endpointWorked) {
+      throw new Error('All Overpass mirrors failed');
+    });
+  } catch (err) {
+    const nowIso = new Date().toISOString();
+    const isCircuitOpen = err instanceof CircuitOpenError;
     db.prepare(`
       UPDATE data_sources SET status = 'DEGRADED', lastSyncAt = ?, errorMessage = ? WHERE id = 'src-osm'
-    `).run(nowIso, 'External Overpass API unreachable or timed out; existing discovery records preserved.');
+    `).run(
+      nowIso,
+      isCircuitOpen
+        ? 'Overpass circuit breaker temporarily open; existing discovery records preserved.'
+        : 'External Overpass API unreachable or timed out; existing discovery records preserved.'
+    );
     return {
       imported: 0,
       skipped: 0,
       sourceStatus: 'DEGRADED',
-      message: 'External Overpass API unreachable in current network environment; existing discovery candidates preserved.',
+      message: isCircuitOpen
+        ? 'Overpass circuit breaker open after repeated upstream failures; existing discovery candidates preserved.'
+        : 'External Overpass API unreachable in current network environment; existing discovery candidates preserved.',
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  if (!endpointWorked) {
+    return {
+      imported: 0,
+      skipped: 0,
+      sourceStatus: 'DEGRADED',
+      message: 'External Overpass API returned empty payload.',
     };
   }
 
@@ -110,36 +140,39 @@ export async function syncMysuruOsmWaterPoints(): Promise<OsmSyncResult> {
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OSM_DISCOVERY', 'UNKNOWN', 'NO_SENSOR', 'UNKNOWN', 'UNKNOWN', NULL, 42, 24, 'LOW', 0, 'OpenStreetMap Overpass API', 0, NULL, 0, ?, ?)
   `);
 
-  for (const el of elements) {
-    if (typeof el.lat !== 'number' || typeof el.lon !== 'number') continue;
-    const id = `wp-osm-${el.id}`;
-    const exists = db.prepare('SELECT id FROM water_points WHERE id = ?').get(id);
-    if (exists) {
-      skipped++;
-      continue;
-    }
-    const name = el.tags?.name || `OSM Drinking Water Node #${el.id}`;
-    const address = el.tags?.['addr:street'] || 'Mysuru Mapped Public Access Point (OSM)';
-    const code = `OSM-${String(el.id).slice(-5)}`;
-    const cat: WaterPointCategory =
-      el.tags?.man_made === 'water_tap' ? 'STANDPOST_TAP' : 'PUBLIC_KIOSK';
+  const batchImport = db.transaction(() => {
+    for (const el of elements) {
+      if (typeof el.lat !== 'number' || typeof el.lon !== 'number') continue;
+      const id = `wp-osm-${el.id}`;
+      const exists = db.prepare('SELECT id FROM water_points WHERE id = ?').get(id);
+      if (exists) {
+        skipped++;
+        continue;
+      }
+      const name = el.tags?.name || `OSM Drinking Water Node #${el.id}`;
+      const address = el.tags?.['addr:street'] || 'Mysuru Mapped Public Access Point (OSM)';
+      const code = `OSM-${String(el.id).slice(-5)}`;
+      const cat: WaterPointCategory =
+        el.tags?.man_made === 'water_tap' ? 'STANDPOST_TAP' : 'PUBLIC_KIOSK';
 
-    insertStmt.run(
-      id,
-      code,
-      name,
-      address,
-      'Mysuru OSM Discovery Zone',
-      el.lat,
-      el.lon,
-      cat,
-      el.tags?.opening_hours || 'Schedule unverified',
-      nowIso,
-      nowIso
-    );
-    recalculateAndPersistWaterPoint(id);
-    imported++;
-  }
+      insertStmt.run(
+        id,
+        code,
+        name,
+        address,
+        'Mysuru OSM Discovery Zone',
+        el.lat,
+        el.lon,
+        cat,
+        el.tags?.opening_hours || 'Schedule unverified',
+        nowIso,
+        nowIso
+      );
+      recalculateAndPersistWaterPoint(id);
+      imported++;
+    }
+  });
+  batchImport();
 
   const totalOsm = (db.prepare(`SELECT COUNT(*) as c FROM water_points WHERE verificationStatus = 'OSM_DISCOVERY'`).get() as { c: number }).c;
   db.prepare(`

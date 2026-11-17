@@ -9,6 +9,7 @@ import type {
   WaterPoint,
 } from '../../shared/types';
 import { apiFetch } from '../utils/api';
+import { compressImageFile } from '../utils/imageCompress';
 import {
   enqueuePendingSubmission,
   isLikelyNetworkOfflineError,
@@ -133,20 +134,20 @@ export function CitizenReportView({
     setGeoMessage('Pilot test coordinates set within ~15m of selected Mysuru kiosk.');
   };
 
-  const handlePhotoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePhotoChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 1_800_000) {
-      setError('Photo must be under 1.8MB.');
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setPhotoUrl(reader.result);
+    setError(null);
+    try {
+      const compressed = await compressImageFile(file, { maxEdgePx: 1280, quality: 0.78 });
+      if (compressed.length > 2_500_000) {
+        setError('Compressed photo still exceeds 1.8MB limit. Please choose a smaller image.');
+        return;
       }
-    };
-    reader.readAsDataURL(file);
+      setPhotoUrl(compressed);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to process photo.');
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {

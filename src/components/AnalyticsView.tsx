@@ -64,7 +64,23 @@ export function AnalyticsView() {
   }, []);
 
   if (loading) {
-    return <p className="text-xs text-slate-500 py-8">Loading reliability analytics from database...</p>;
+    return (
+      <div className="space-y-6 animate-pulse" aria-busy="true" aria-label="Loading reliability analytics">
+        <div className="h-7 w-72 bg-slate-200 dark:bg-slate-800 rounded" />
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          {[0, 1, 2].map((idx) => (
+            <div key={idx} className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2">
+              <div className="h-3 w-32 bg-slate-200 dark:bg-slate-800 rounded" />
+              <div className="h-7 w-16 bg-slate-200 dark:bg-slate-800 rounded" />
+            </div>
+          ))}
+        </div>
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-7 h-72 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900" />
+          <div className="lg:col-span-5 h-72 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900" />
+        </div>
+      </div>
+    );
   }
 
   if (error || !rel || !rest) {

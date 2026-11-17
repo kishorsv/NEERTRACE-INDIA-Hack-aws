@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -52,14 +52,33 @@ import { BrandMark } from './components/BrandMark';
 import { LandingPage } from './components/LandingPage';
 import { AuthModal } from './components/AuthModal';
 import { DashboardOverview, type OverviewPayload } from './components/DashboardOverview';
-import { MysuruMap } from './components/MysuruMap';
-import { WaterPointsView } from './components/WaterPointsView';
-import { CitizenReportView } from './components/CitizenReportView';
-import { FieldWorkerView } from './components/FieldWorkerView';
-import { AnalyticsView } from './components/AnalyticsView';
-import { AdminConsoleView } from './components/AdminConsoleView';
-import { WaterPointDetailDrawer } from './components/WaterPointDetailDrawer';
-import { NotificationsDrawer } from './components/NotificationsDrawer';
+
+const MysuruMap = React.lazy(() => import('./components/MysuruMap').then((m) => ({ default: m.MysuruMap })));
+const WaterPointsView = React.lazy(() => import('./components/WaterPointsView').then((m) => ({ default: m.WaterPointsView })));
+const CitizenReportView = React.lazy(() => import('./components/CitizenReportView').then((m) => ({ default: m.CitizenReportView })));
+const FieldWorkerView = React.lazy(() => import('./components/FieldWorkerView').then((m) => ({ default: m.FieldWorkerView })));
+const AnalyticsView = React.lazy(() => import('./components/AnalyticsView').then((m) => ({ default: m.AnalyticsView })));
+const AdminConsoleView = React.lazy(() => import('./components/AdminConsoleView').then((m) => ({ default: m.AdminConsoleView })));
+const WaterPointDetailDrawer = React.lazy(() =>
+  import('./components/WaterPointDetailDrawer').then((m) => ({ default: m.WaterPointDetailDrawer }))
+);
+const NotificationsDrawer = React.lazy(() =>
+  import('./components/NotificationsDrawer').then((m) => ({ default: m.NotificationsDrawer }))
+);
+
+function WorkspaceSkeleton() {
+  return (
+    <div className="space-y-4 animate-pulse" aria-busy="true" aria-label="Loading view">
+      <div className="h-8 w-56 rounded-lg bg-slate-200 dark:bg-slate-800" />
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="h-28 rounded-xl bg-slate-200 dark:bg-slate-800" />
+        <div className="h-28 rounded-xl bg-slate-200 dark:bg-slate-800" />
+        <div className="h-28 rounded-xl bg-slate-200 dark:bg-slate-800" />
+      </div>
+      <div className="h-72 rounded-xl bg-slate-200 dark:bg-slate-800" />
+    </div>
+  );
+}
 
 type WorkspaceTab = 'overview' | 'map' | 'registry' | 'report' | 'field' | 'analytics' | 'admin';
 
@@ -435,8 +454,10 @@ export default function App() {
     setProximityBannerAlerts([]);
   };
 
-  // Real-time WebSocket synchronization
+  // Real-time WebSocket synchronization (active in workspace mode, coalesced over 450ms bursts)
   useEffect(() => {
+    if (viewMode !== 'workspace') return;
+    let coalesceTimer: number | null = null;
     const disconnect = connectRealtimeSocket((event) => {
       if (
         event === 'water_point:updated' ||
@@ -446,11 +467,18 @@ export default function App() {
         event === 'notification:created' ||
         event === 'system:synced'
       ) {
-        loadAllData();
+        if (coalesceTimer !== null) window.clearTimeout(coalesceTimer);
+        coalesceTimer = window.setTimeout(() => {
+          coalesceTimer = null;
+          loadAllData();
+        }, 450);
       }
     });
-    return disconnect;
-  }, [loadAllData]);
+    return () => {
+      if (coalesceTimer !== null) window.clearTimeout(coalesceTimer);
+      disconnect();
+    };
+  }, [viewMode, loadAllData]);
 
   const handleLogout = async () => {
     try {
@@ -751,98 +779,106 @@ export default function App() {
             </div>
           )}
 
-          {activeTab === 'overview' && (
-            <DashboardOverview
-              overview={overview}
-              incidents={incidents}
-              apiHealthy={apiHealthy}
-              currentUser={currentUser}
-              onSelectWaterPoint={(id) => setSelectedWaterPointId(id)}
-              onNavigateTab={(t) => setActiveTab(t as WorkspaceTab)}
-            />
-          )}
+          <Suspense fallback={<WorkspaceSkeleton />}>
+            {activeTab === 'overview' && (
+              <DashboardOverview
+                overview={overview}
+                incidents={incidents}
+                apiHealthy={apiHealthy}
+                currentUser={currentUser}
+                onSelectWaterPoint={(id) => setSelectedWaterPointId(id)}
+                onNavigateTab={(t) => setActiveTab(t as WorkspaceTab)}
+              />
+            )}
 
-          {activeTab === 'map' && (
-            <MysuruMap
-              waterPoints={waterPoints}
-              onSelectWaterPoint={(id) => setSelectedWaterPointId(id)}
-            />
-          )}
+            {activeTab === 'map' && (
+              <MysuruMap
+                waterPoints={waterPoints}
+                onSelectWaterPoint={(id) => setSelectedWaterPointId(id)}
+              />
+            )}
 
-          {activeTab === 'registry' && (
-            <WaterPointsView
-              waterPoints={waterPoints}
-              currentUser={currentUser}
-              onSelectWaterPoint={(id) => setSelectedWaterPointId(id)}
-              onRefresh={loadAllData}
-            />
-          )}
+            {activeTab === 'registry' && (
+              <WaterPointsView
+                waterPoints={waterPoints}
+                currentUser={currentUser}
+                onSelectWaterPoint={(id) => setSelectedWaterPointId(id)}
+                onRefresh={loadAllData}
+              />
+            )}
 
-          {activeTab === 'report' && (
-            <CitizenReportView
-              waterPoints={waterPoints}
-              preselectedWaterPointId={preselectedReportWpId}
-              currentUser={currentUser}
-              onRequireAuth={() => setAuthModalOpen(true)}
-              onReportSubmitted={loadAllData}
-            />
-          )}
+            {activeTab === 'report' && (
+              <CitizenReportView
+                waterPoints={waterPoints}
+                preselectedWaterPointId={preselectedReportWpId}
+                currentUser={currentUser}
+                onRequireAuth={() => setAuthModalOpen(true)}
+                onReportSubmitted={loadAllData}
+              />
+            )}
 
-          {activeTab === 'field' && (
-            <FieldWorkerView
-              waterPoints={waterPoints}
-              currentUser={currentUser}
-              proximityEnabled={proximityState.enabled}
-              nearestHighUrgencyMeters={proximityState.nearestDistanceMeters}
-              activeInsideAlerts={activeInsideAlerts}
-              onToggleProximityWatch={handleToggleProximityWatch}
-              onOpenNotifications={() => setNotifDrawerOpen(true)}
-              onRequireAuth={() => setAuthModalOpen(true)}
-              onUpdated={loadAllData}
-            />
-          )}
+            {activeTab === 'field' && (
+              <FieldWorkerView
+                waterPoints={waterPoints}
+                currentUser={currentUser}
+                proximityEnabled={proximityState.enabled}
+                nearestHighUrgencyMeters={proximityState.nearestDistanceMeters}
+                activeInsideAlerts={activeInsideAlerts}
+                onToggleProximityWatch={handleToggleProximityWatch}
+                onOpenNotifications={() => setNotifDrawerOpen(true)}
+                onRequireAuth={() => setAuthModalOpen(true)}
+                onUpdated={loadAllData}
+              />
+            )}
 
-          {activeTab === 'analytics' && <AnalyticsView />}
+            {activeTab === 'analytics' && <AnalyticsView />}
 
-          {activeTab === 'admin' && (
-            <AdminConsoleView
-              currentUser={currentUser}
-              incidents={incidents}
-              waterPoints={waterPoints}
-              onRequireAuth={() => setAuthModalOpen(true)}
-              onRefresh={loadAllData}
-            />
-          )}
+            {activeTab === 'admin' && (
+              <AdminConsoleView
+                currentUser={currentUser}
+                incidents={incidents}
+                waterPoints={waterPoints}
+                onRequireAuth={() => setAuthModalOpen(true)}
+                onRefresh={loadAllData}
+              />
+            )}
+          </Suspense>
         </main>
       </div>
 
-      <WaterPointDetailDrawer
-        waterPointId={selectedWaterPointId}
-        currentUser={currentUser}
-        onClose={() => setSelectedWaterPointId(null)}
-        onReportIssue={(wpId) => {
-          setSelectedWaterPointId(null);
-          setPreselectedReportWpId(wpId);
-          setActiveTab('report');
-        }}
-      />
+      <Suspense fallback={null}>
+        {selectedWaterPointId && (
+          <WaterPointDetailDrawer
+            waterPointId={selectedWaterPointId}
+            currentUser={currentUser}
+            onClose={() => setSelectedWaterPointId(null)}
+            onReportIssue={(wpId) => {
+              setSelectedWaterPointId(null);
+              setPreselectedReportWpId(wpId);
+              setActiveTab('report');
+            }}
+          />
+        )}
 
-      <NotificationsDrawer
-        open={notifDrawerOpen}
-        notifications={notifications}
-        currentUser={currentUser}
-        proximityState={proximityState}
-        activeInsideAlerts={activeInsideAlerts}
-        notificationPermission={notificationPermission}
-        proximityError={proximityError}
-        checkingProximity={checkingProximity}
-        onToggleProximityWatch={handleToggleProximityWatch}
-        onSimulateEntry500m={handleSimulateEntry500m}
-        onSimulateExitGeofence={handleSimulateExitGeofence}
-        onInspectWaterPoint={(wpId) => setSelectedWaterPointId(wpId)}
-        onClose={() => setNotifDrawerOpen(false)}
-        onMarkedRead={loadAllData}
-      />
+        {notifDrawerOpen && (
+          <NotificationsDrawer
+            open={notifDrawerOpen}
+            notifications={notifications}
+            currentUser={currentUser}
+            proximityState={proximityState}
+            activeInsideAlerts={activeInsideAlerts}
+            notificationPermission={notificationPermission}
+            proximityError={proximityError}
+            checkingProximity={checkingProximity}
+            onToggleProximityWatch={handleToggleProximityWatch}
+            onSimulateEntry500m={handleSimulateEntry500m}
+            onSimulateExitGeofence={handleSimulateExitGeofence}
+            onInspectWaterPoint={(wpId) => setSelectedWaterPointId(wpId)}
+            onClose={() => setNotifDrawerOpen(false)}
+            onMarkedRead={loadAllData}
+          />
+        )}
+      </Suspense>
 
       <AuthModal
         open={authModalOpen}
